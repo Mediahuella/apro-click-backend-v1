@@ -146,9 +146,18 @@ query pedidoFulfillmentOrders($id: ID!) {
         node {
           id
           status
+          deliveryMethod { methodType }
         }
       }
     }
+  }
+}
+"""
+
+_PREPARED_FOR_PICKUP = """
+mutation listoParaRetiro($input: FulfillmentOrderLineItemsPreparedForPickupInput!) {
+  fulfillmentOrderLineItemsPreparedForPickup(input: $input) {
+    userErrors { field message code }
   }
 }
 """
@@ -532,6 +541,57 @@ def fulfill_all_pending(
 
     if errors:
         raise ValueError("; ".join(errors))
+
+
+def prepare_pickup_fulfillment_orders(
+    shop_domain: str,
+    access_token: str,
+    shopify_order_id: str,
+) -> None:
+    """Marca como listos para retiro los FulfillmentOrders de retiro abiertos.
+
+    Shopify envía al cliente el aviso «listo para retiro». Requiere el scope
+    ``write_merchant_managed_fulfillment_orders``. Lanza ``ValueError`` si el
+    pedido no tiene retiros pendientes o si Shopify devuelve userErrors.
+    """
+    oid = str(shopify_order_id).strip()
+    if not oid:
+        raise ValueError("shopify_order_id vacío")
+    data = _graphql(
+        shop_domain,
+        access_token,
+        _FULFILLMENT_ORDERS_QUERY,
+        {"id": f"gid://shopify/Order/{oid}"},
+    )
+    edges = ((data.get("order") or {}).get("fulfillmentOrders") or {}).get("edges") or []
+    pickup_ids = [
+        e["node"]["id"]
+        for e in edges
+        if isinstance(e, dict)
+        and isinstance(e.get("node"), dict)
+        and e["node"].get("status") in ("OPEN", "IN_PROGRESS")
+        and ((e["node"].get("deliveryMethod") or {}).get("methodType") == "PICK_UP")
+    ]
+    if not pickup_ids:
+        raise ValueError("El pedido no tiene productos pendientes de retiro en tienda")
+
+    result = _graphql(
+        shop_domain,
+        access_token,
+        _PREPARED_FOR_PICKUP,
+        {
+            "input": {
+                "lineItemsByFulfillmentOrder": [
+                    {"fulfillmentOrderId": fo_id} for fo_id in pickup_ids
+                ]
+            }
+        },
+    )
+    uerr = (result.get("fulfillmentOrderLineItemsPreparedForPickup") or {}).get(
+        "userErrors"
+    ) or []
+    if uerr:
+        raise ValueError(_format_user_errors(uerr))
 
 
 def fetch_order_rest(

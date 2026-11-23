@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import sys
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -39,6 +39,7 @@ from database.models.company import Company  # noqa: E402
 from database.models.quote_request import QuoteRequest  # noqa: E402
 from database.models.shopify import ShopifyAppInstallation  # noqa: E402
 from database.models.shopify_order import ShopifyOrder  # noqa: E402
+from shopify.billing_attributes import atributos_pedido  # noqa: E402
 from utils.shopify_graphql import graphql_call  # noqa: E402
 
 _GID_SHOPIFY_COMPANY = re.compile(r"^gid://shopify/Company/(\d+)$")
@@ -124,6 +125,39 @@ def _line_items_for_storage(order: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+_SHIPPING_ADDRESS_FIELDS = (
+    "name",
+    "company",
+    "address1",
+    "address2",
+    "city",
+    "province",
+    "province_code",
+    "zip",
+    "country",
+    "country_code",
+    "phone",
+)
+
+
+def _shipping_address_for_storage(order: dict[str, Any]) -> dict[str, str]:
+    """Dirección de despacho del payload REST, solo con los campos que muestra el panel.
+
+    Devuelve ``{}`` si el pedido no tiene dirección (retiro en tienda, productos
+    digitales): así se distingue de ``NULL`` = pedido guardado antes de la
+    migración ``033``, que el detalle completa consultando a Shopify.
+    """
+    raw = order.get("shipping_address")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key in _SHIPPING_ADDRESS_FIELDS:
+        value = raw.get(key)
+        if value is not None and str(value).strip():
+            out[key] = str(value).strip()[:255]
+    return out
+
+
 def _shipping_lines_for_storage(order: dict[str, Any]) -> list[dict[str, Any]]:
     raw = order.get("shipping_lines")
     if not isinstance(raw, list):
@@ -176,6 +210,23 @@ def _note_attributes(order: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+def _parse_pickup_date(raw: str) -> date | None:
+    """Fecha del atributo ``fecha_retiro``.
+
+    La extensión escribe ``DD-MM-AAAA`` (formato chileno) desde el 11-11-2026;
+    los pedidos anteriores traen ``AAAA-MM-DD``. Se aceptan ambos.
+    """
+    value = (raw or "").strip()
+    try:
+        return datetime.strptime(value, "%d-%m-%Y").date()
+    except ValueError:
+        pass
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
 def _pickup_from_order(order: dict[str, Any]) -> tuple[date | None, str | None]:
     """Fecha y sucursal de retiro elegidas en el checkout.
 
@@ -184,9 +235,8 @@ def _pickup_from_order(order: dict[str, Any]) -> tuple[date | None, str | None]:
     se descarta (el pedido sigue sincronizándose).
     """
     attrs = _note_attributes(order)
-    try:
-        pickup_date = date.fromisoformat(attrs.get(PICKUP_DATE_ATTRIBUTE, ""))
-    except ValueError:
+    pickup_date = _parse_pickup_date(attrs.get(PICKUP_DATE_ATTRIBUTE, ""))
+    if pickup_date is None:
         return None, None
     location = (attrs.get(PICKUP_LOCATION_ATTRIBUTE) or "").strip()[:255] or None
     return pickup_date, location
@@ -204,7 +254,12 @@ def _order_tags(order: dict[str, Any]) -> set[str]:
 
 
 def _pickup_tags(pickup_date: date) -> list[str]:
-    return [PICKUP_TAG, f"{PICKUP_TAG}-{pickup_date.isoformat()}"]
+    return [PICKUP_TAG, f"{PICKUP_TAG}-{pickup_date.strftime('%d-%m-%Y')}"]
+
+
+def _legacy_pickup_tag(pickup_date: date) -> str:
+    """Etiqueta ``retiro-AAAA-MM-DD`` de los pedidos etiquetados antes del 11-11-2026."""
+    return f"{PICKUP_TAG}-{pickup_date.isoformat()}"
 
 
 def _tag_pickup_order(
@@ -213,14 +268,19 @@ def _tag_pickup_order(
     order: dict[str, Any],
     pickup_date: date,
 ) -> None:
-    """Etiqueta el pedido con ``retiro`` y ``retiro-AAAA-MM-DD``.
+    """Etiqueta el pedido con ``retiro`` y ``retiro-DD-MM-AAAA``.
 
     Best-effort: la etiqueta solo sirve para filtrar en el admin de Shopify; si
     falla, el pedido igual queda guardado con su fecha. Solo llama a Shopify si
     falta alguna etiqueta, así el ``orders/updated`` que dispara el propio
     ``tagsAdd`` no vuelve a etiquetar.
     """
-    missing = [t for t in _pickup_tags(pickup_date) if t not in _order_tags(order)]
+    tags = _order_tags(order)
+    missing = [t for t in _pickup_tags(pickup_date) if t not in tags]
+    # Un pedido que ya tiene la etiqueta con fecha en el formato anterior no se
+    # vuelve a etiquetar: quedaría con dos etiquetas para el mismo día.
+    if _legacy_pickup_tag(pickup_date) in tags:
+        missing = [t for t in missing if t == PICKUP_TAG]
     if not missing:
         return
     order_gid = order.get("admin_graphql_api_id") or (
@@ -243,6 +303,82 @@ def _tag_pickup_order(
     except Exception:  # noqa: BLE001 — etiqueta best-effort
         logger.exception(
             "Error etiquetando el pedido de retiro", extra={"order_gid": order_gid}
+        )
+
+
+_ORDER_UPDATE_ATTRIBUTES = """
+mutation agregarFacturacion($input: OrderInput!) {
+  orderUpdate(input: $input) {
+    order { id }
+    userErrors { field message }
+  }
+}
+"""
+
+#: Pedidos que no pasan por la extensión ``manejo-factura`` del checkout:
+#: Draft Orders completados desde el admin o pagados con su link, y los que
+#: completa la propia app (``source_name`` = id numérico de la app).
+DRAFT_ORDER_SOURCE = "shopify_draft_order"
+BILLING_KEY_ATTRIBUTE = "Rut"
+
+
+def _needs_billing_attributes(order: dict[str, Any]) -> bool:
+    """Pedido B2B que viene de un Draft Order y no trae los datos de facturación."""
+    source = str(order.get("source_name") or "").strip()
+    if source != DRAFT_ORDER_SOURCE and not source.isdigit():
+        return False
+    if not _shopify_b2b_company_id_from_order_payload(order):
+        return False
+    return BILLING_KEY_ATTRIBUTE not in _note_attributes(order)
+
+
+def _add_billing_attributes(
+    shop_domain: str,
+    access_token: str,
+    order: dict[str, Any],
+    billing: list[dict[str, str]],
+) -> None:
+    """Agrega al pedido los datos de facturación que escribe el checkout.
+
+    ``orderUpdate`` reemplaza la lista completa de atributos, así que se
+    conservan los que ya traía el pedido (p. ej. ``fecha_retiro``). El
+    ``orders/updated`` que dispara ya trae ``Rut`` y no vuelve a entrar aquí.
+    Best-effort: si falla, el pedido igual queda guardado.
+    """
+    order_gid = order.get("admin_graphql_api_id") or (
+        f"gid://shopify/Order/{_coerce_shopify_order_id(order['id'])}"
+    )
+    existentes = _note_attributes(order)
+    nuevos = {a["key"]: a["value"] for a in billing}
+    merged = {**nuevos, **{k: v for k, v in existentes.items() if k not in nuevos}}
+    try:
+        data = graphql_call(
+            shop_domain,
+            access_token,
+            _ORDER_UPDATE_ATTRIBUTES,
+            {
+                "input": {
+                    "id": order_gid,
+                    "customAttributes": [{"key": k, "value": v} for k, v in merged.items()],
+                }
+            },
+            timeout=8,
+        )
+        errs = (data.get("orderUpdate") or {}).get("userErrors") or []
+        if errs:
+            logger.warning(
+                "No se pudieron agregar los datos de facturación al pedido",
+                extra={"order_gid": order_gid, "errors": errs},
+            )
+        else:
+            logger.info(
+                "Datos de facturación agregados al pedido desde Draft Order",
+                extra={"order_gid": order_gid, "order_name": order.get("name")},
+            )
+    except Exception:  # noqa: BLE001 — best-effort
+        logger.exception(
+            "Error agregando los datos de facturación al pedido",
+            extra={"order_gid": order_gid},
         )
 
 
@@ -404,6 +540,7 @@ def upsert_from_shopify_payload(
     soid_str = (order.get("name") or "").strip() or f"#{shopify_order_id}"
     lines = _line_items_for_storage(order)
     shipping = _shipping_lines_for_storage(order)
+    shipping_address = _shipping_address_for_storage(order)
     fin = order.get("financial_status")
     fin_s = fin if isinstance(fin, str) else None
     internal = internal_status_from_financial(fin_s)
@@ -428,6 +565,9 @@ def upsert_from_shopify_payload(
     gateways = _payment_gateways_for_storage(order)
     pickup_date, pickup_location = _pickup_from_order(order)
     tag_with: tuple[str, str] | None = None
+    billing: list[dict[str, str]] = []
+    billing_with: tuple[str, str] | None = None
+    needs_billing = _needs_billing_attributes(order)
 
     with get_session() as session:
         inst = session.scalar(
@@ -469,11 +609,17 @@ def upsert_from_shopify_payload(
             row.company_id = company_id
         row.line_items = lines
         row.shipping_lines = shipping if shipping else None
+        row.shipping_address = shipping_address
         row.payment_gateway_names = gateways or None
         row.pickup_date = pickup_date
         row.pickup_location = pickup_location
         if pickup_date and inst and (inst.shopify_access_token or "").strip():
             tag_with = (inst.shop_domain, inst.shopify_access_token.strip())
+        if needs_billing and inst and (inst.shopify_access_token or "").strip():
+            billing = atributos_pedido(
+                session, _shopify_b2b_company_id_from_order_payload(order) or ""
+            )
+            billing_with = (inst.shop_domain, inst.shopify_access_token.strip())
         # Cierre del ciclo de cotización (best-effort) si el pedido viene de un draft.
         _close_quote_for_order(
             session,
@@ -487,6 +633,8 @@ def upsert_from_shopify_payload(
     # Fuera de la transacción: una llamada lenta a Shopify no debe retener la sesión.
     if tag_with and pickup_date:
         _tag_pickup_order(tag_with[0], tag_with[1], order, pickup_date)
+    if billing and billing_with:
+        _add_billing_attributes(billing_with[0], billing_with[1], order, billing)
     return out
 
 
@@ -669,7 +817,57 @@ def get_order_for_user(user: dict[str, Any], order_id: str) -> dict[str, Any] | 
             return None
         data = row.to_dict()
         data["company"] = _company_block(row.company)
-        return data
+        shop_domain = row.shop_domain
+        shopify_oid = row.shopify_order_id
+        missing_address = row.shipping_address is None
+
+    if missing_address:
+        refreshed = _refresh_shipping_address(shop_domain, shopify_oid)
+        if refreshed is not None:
+            data["shipping_address"] = refreshed
+    return data
+
+
+def _refresh_shipping_address(shop_domain: str, shopify_order_id: str) -> dict | None:
+    """Trae de Shopify la dirección de un pedido guardado antes de la migración ``033``.
+
+    Best-effort: se guarda (``{}`` si no tiene) para no volver a consultar; si
+    Shopify falla, el detalle se muestra igual sin dirección. Cada sesión se
+    abre y cierra por separado: el pool es de una conexión.
+    """
+    from services.shopify_order_graphql import fetch_order_rest  # noqa: WPS433
+
+    with get_session() as session:
+        inst = session.scalar(
+            select(ShopifyAppInstallation).where(
+                ShopifyAppInstallation.shop_domain == shop_domain
+            )
+        )
+        token = ((inst.shopify_access_token if inst else None) or "").strip()
+    if not token:
+        return None
+    try:
+        fresh = fetch_order_rest(shop_domain, token, shopify_order_id)
+    except Exception:  # noqa: BLE001 — la dirección es complementaria
+        logger.exception(
+            "No se pudo traer la dirección de despacho desde Shopify",
+            extra={"shop_domain": shop_domain, "shopify_order_id": shopify_order_id},
+        )
+        return None
+    address = _shipping_address_for_storage(fresh)
+    with get_session() as session:
+        row = session.scalar(
+            select(ShopifyOrder).where(
+                and_(
+                    ShopifyOrder.shop_domain == shop_domain,
+                    ShopifyOrder.shopify_order_id == shopify_order_id,
+                )
+            )
+        )
+        if row is not None:
+            row.shipping_address = address
+            session.commit()
+    return address
 
 
 def apply_order_updates(
@@ -902,6 +1100,7 @@ def fulfill_order(
             raise PermissionError("Sin permiso para preparar este pedido")
         if row.fulfillment_status == "fulfilled":
             raise ValueError("El pedido ya está completamente preparado")
+        _ensure_order_paid(row)
         shop_domain = row.shop_domain
         shopify_oid = row.shopify_order_id
 
@@ -926,6 +1125,77 @@ def fulfill_order(
         row3 = get_order_by_id(session, order_id)
         if row3:
             row3.last_intervened_by_user_id = uid
+            session.commit()
+
+    out = get_order_for_user(user, order_id)
+    if not out:
+        raise LookupError("Pedido no encontrado")
+    return out
+
+
+# Estados de pago de Shopify con los que el pedido se puede preparar. Un
+# reembolso parcial no deshace el pago del resto del pedido.
+PAID_FINANCIAL_STATUSES = frozenset({"paid", "partially_refunded"})
+
+
+def _ensure_order_paid(row: ShopifyOrder) -> None:
+    """Un pedido solo se prepara (o se marca listo/retirado) si está pagado."""
+    if (row.financial_status or "").strip().lower() not in PAID_FINANCIAL_STATUSES:
+        raise ValueError("El pedido no está pagado; no se puede preparar")
+
+
+def mark_order_ready_for_pickup(user: dict[str, Any], order_id: str) -> dict[str, Any]:
+    """Marca un pedido de retiro en tienda como listo para retirar.
+
+    Llama a ``fulfillmentOrderLineItemsPreparedForPickup``: Shopify le avisa al
+    cliente («Tu pedido está listo para retiro»). El pedido sigue abierto; se
+    cierra con ``fulfill_order`` cuando el cliente lo retira. Guarda
+    ``pickup_ready_at`` para que el panel sepa qué botón mostrar.
+    """
+    from services.shopify_order_graphql import (  # noqa: WPS433
+        fetch_order_rest,
+        prepare_pickup_fulfillment_orders,
+    )
+    from utils.cognito_order_access import (  # noqa: WPS433
+        can_shopify_edit_order,
+        get_order_by_id,
+    )
+
+    uid = uuid.UUID(user["id"])
+    with get_session() as session:
+        row: ShopifyOrder | None = get_order_by_id(session, order_id)
+        if not row:
+            raise LookupError("Pedido no encontrado")
+        if not can_shopify_edit_order(user, row):
+            raise PermissionError("Sin permiso para preparar este pedido")
+        if row.fulfillment_status == "fulfilled":
+            raise ValueError("El pedido ya fue retirado")
+        if row.pickup_ready_at is not None:
+            raise ValueError("El pedido ya está marcado como listo para retiro")
+        _ensure_order_paid(row)
+        shop_domain = row.shop_domain
+        shopify_oid = row.shopify_order_id
+
+    # Token antes de abrir otra sesión: el pool es de una conexión.
+    with get_session() as session:
+        inst = session.scalar(
+            select(ShopifyAppInstallation).where(
+                ShopifyAppInstallation.shop_domain == shop_domain
+            )
+        )
+        token = ((inst.shopify_access_token if inst else None) or "").strip()
+    if not token:
+        raise ValueError("La tienda no tiene token OAuth; conecta Shopify en el admin")
+
+    prepare_pickup_fulfillment_orders(shop_domain, token, shopify_oid)
+    fresh = fetch_order_rest(shop_domain, token, shopify_oid)
+    upsert_from_shopify_payload(shop_domain, fresh)
+
+    with get_session() as session:
+        row2 = get_order_by_id(session, order_id)
+        if row2:
+            row2.pickup_ready_at = datetime.now(timezone.utc)
+            row2.last_intervened_by_user_id = uid
             session.commit()
 
     out = get_order_for_user(user, order_id)

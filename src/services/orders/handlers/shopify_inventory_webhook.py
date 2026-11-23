@@ -80,6 +80,11 @@ def _header(headers: dict | None, name: str) -> str | None:
 def lambda_handler(event: dict, context: LambdaContext) -> dict:
     headers = event.get("headers") or {}
     topic = (_header(headers, "x-shopify-topic") or "").lower()
+    # Entrada: dominio propio (CloudFront agrega X-Amz-Cf-Id) o la URL execute-api.
+    logger.info(
+        "Webhook Shopify recibido",
+        extra={"topic": topic, "via_cloudfront": bool(_header(headers, "x-amz-cf-id"))},
+    )
     if topic and topic != _TOPIC:
         return {"statusCode": 200, "body": "ignored"}
 

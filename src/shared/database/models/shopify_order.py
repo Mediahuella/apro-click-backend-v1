@@ -132,6 +132,23 @@ class ShopifyOrder(Base, TimestampMixin, DictMixin):
         nullable=True,
         doc="Sucursal de retiro (atributo `sucursal_retiro`).",
     )
+    shipping_address: Mapped[dict | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        doc=(
+            "Dirección de despacho (nombre, empresa, calle, comuna, región, "
+            "teléfono…). `{}` = el pedido no tiene (retiro en tienda); NULL = "
+            "pedido anterior a la migración 033, el detalle la completa desde Shopify."
+        ),
+    )
+    pickup_ready_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        doc=(
+            "Cuándo se marcó «listo para retiro» desde el panel "
+            "(Shopify avisa al cliente). NULL = aún no está listo."
+        ),
+    )
 
     company = relationship("Company", back_populates="shopify_orders")
     last_intervened_by_user = relationship(

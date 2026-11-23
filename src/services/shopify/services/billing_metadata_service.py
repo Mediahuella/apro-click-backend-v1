@@ -5,13 +5,12 @@ import logging
 import re
 from typing import Any
 
-from sqlalchemy import exists, or_, select
+from sqlalchemy import select
 
 from database.engine import get_session
 from database.models.company import Company
 from database.models.shopify import ShopifyAppInstallation
-from database.models.user import User
-from database.models.user_company import UserCompany
+from shopify.billing_attributes import atributos_facturacion
 
 logger = logging.getLogger(__name__)
 
@@ -96,66 +95,19 @@ def resolve_billing_for_checkout(
             )
             return empty
 
-        billing_documento = company.billing_documento
-        billing_rut = company.billing_rut
-        billing_razon_social = company.billing_razon_social
-        billing_giro = company.billing_giro
-        billing_region = company.billing_region
-        billing_direccion = company.billing_direccion
-        company_name = company.name
-        company_uuid = company.id
+        # Misma lógica que usa quotes al completar un Draft Order (shared/shopify).
+        note_attributes = atributos_facturacion(session, company)
 
-        uc_exists = exists().where(
-            UserCompany.user_id == User.id,
-            UserCompany.company_id == company_uuid,
-        )
-        seller = session.execute(
-            select(User)
-            .where(User.role == "SALES")
-            .where(User.status == "ACTIVE")
-            .where(User.codigo_sap.is_not(None))
-            .where(User.codigo_sap != "")
-            .where(or_(User.company_id == company_uuid, uc_exists))
-            .order_by(User.codigo_sap.asc())
-            .limit(1)
-        ).scalar_one_or_none()
-        vendedor_sap = (
-            (seller.codigo_sap or "").strip() if seller else ""
-        )
-
-    note_attributes: dict[str, str] = {}
-    if billing_documento:
-        note_attributes["Documento"] = billing_documento.strip()
-    if billing_rut:
-        note_attributes["Rut"] = billing_rut.strip()
-    razon = (billing_razon_social or "").strip() or (company_name or "").strip()
-    if razon:
-        note_attributes["Razon Social"] = razon
-    if billing_giro:
-        note_attributes["Giro"] = billing_giro.strip()
-    if billing_region:
-        note_attributes["Region"] = billing_region.strip()
-    if billing_direccion:
-        note_attributes["Dirección"] = billing_direccion.strip()
-
-    if vendedor_sap:
-        note_attributes["Vendedor"] = vendedor_sap
-
-    billing: dict[str, str] = {}
-    if billing_documento and billing_documento.strip():
-        billing["documento"] = billing_documento.strip()
-    if billing_rut and billing_rut.strip():
-        billing["rut"] = billing_rut.strip()
-    if razon:
-        billing["razon_social"] = razon
-    if billing_giro and billing_giro.strip():
-        billing["giro"] = billing_giro.strip()
-    if billing_region and billing_region.strip():
-        billing["region"] = billing_region.strip()
-    if billing_direccion and billing_direccion.strip():
-        billing["direccion"] = billing_direccion.strip()
-    if vendedor_sap:
-        billing["vendedor"] = vendedor_sap
+    claves = {
+        "Documento": "documento",
+        "Rut": "rut",
+        "Razon Social": "razon_social",
+        "Giro": "giro",
+        "Region": "region",
+        "Dirección": "direccion",
+        "Vendedor": "vendedor",
+    }
+    billing: dict[str, str] = {claves[k]: v for k, v in note_attributes.items() if k in claves}
 
     return note_attributes, billing
 

@@ -66,6 +66,11 @@ def lambda_handler(event: dict, context: LambdaContext) -> dict:
     shop_domain = _header(headers, "x-shopify-shop-domain")
     raw = _raw_body(event)
     topic = _header(headers, "x-shopify-topic") or ""
+    # Entrada: dominio propio (CloudFront agrega X-Amz-Cf-Id) o la URL execute-api.
+    logger.info(
+        "Webhook Shopify recibido",
+        extra={"topic": topic, "via_cloudfront": bool(_header(headers, "x-amz-cf-id"))},
+    )
 
     if not get_shopify_webhook_secret():
         logger.error("SHOPIFY_CLIENT_SECRET no configurado")

@@ -40,6 +40,7 @@ from services.order_service import (  # noqa: E402
     get_order_for_user,
     get_order_stats_for_user,
     list_orders_for_user,
+    mark_order_ready_for_pickup,
     send_order_invoice,
 )
 from utils.cognito_order_access import (  # noqa: E402
@@ -259,6 +260,31 @@ def fulfill(order_id: str):
     except Exception:
         logger.exception("Error preparando pedido")
         raise InternalServerError("Error preparando pedido")
+
+
+@app.post("/api/v1/orders/<order_id>/ready-for-pickup")
+@tracer.capture_method
+def ready_for_pickup(order_id: str):
+    """Retiro en tienda: marca el pedido como listo para retirar (Shopify avisa al cliente)."""
+    try:
+        user = _require_reader()
+        if user.get("role") not in INTERVENTION_ROLES:
+            raise ForbiddenError("Sin permiso para preparar el pedido")
+        data = mark_order_ready_for_pickup(user, order_id)
+        return {"statusCode": 200, "message": "OK", "data": data}
+    except LookupError as e:
+        raise NotFoundError(str(e))
+    except PermissionError as e:
+        raise ForbiddenError(str(e))
+    except ValueError as e:
+        raise BadRequestError(str(e))
+    except UnauthorizedError:
+        raise
+    except ForbiddenError:
+        raise
+    except Exception:
+        logger.exception("Error marcando el pedido como listo para retiro")
+        raise InternalServerError("Error marcando el pedido como listo para retiro")
 
 
 def lambda_handler(event: dict, context: LambdaContext):

@@ -73,6 +73,9 @@ functions:
           path: /api/v1/orders/{order_id}/fulfill
           method: post
       - httpApi:
+          path: /api/v1/orders/{order_id}/ready-for-pickup
+          method: post
+      - httpApi:
           path: /api/v1/orders/{order_id}
           method: get
       - httpApi:
