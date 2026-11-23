@@ -149,6 +149,9 @@ functions:
           path: /api/v1/quotes/{quote_id}/complete
           method: post
       - httpApi:
+          path: /api/v1/quotes/{quote_id}/order
+          method: post
+      - httpApi:
           path: /api/v1/quotes/{quote_id}
           method: get
       - httpApi:

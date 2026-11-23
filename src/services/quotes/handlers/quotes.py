@@ -7,7 +7,7 @@
 - ``GET /api/v1/quotes/{id}/pay?token=`` — token HMAC propio (``pay_url`` del
   listado/detalle); 302 al ``invoiceUrl`` del Draft Order (el mismo link de pago
   que Shopify manda por correo). Al pagarlo, el checkout genera el pedido.
-- ``PATCH /api/v1/quotes/{id}`` y ``POST .../draft|invoice|complete``, ``GET .../shipping-rates``
+- ``PATCH /api/v1/quotes/{id}`` y ``POST .../draft|invoice|complete|order``, ``GET .../shipping-rates``
   — SALES/ADMIN/SUPERADMIN, y además acotado a las empresas visibles del usuario
   (``_ensure_quote_in_scope``): un SALES no puede negociar cotizaciones de una
   empresa que no le corresponde aunque conozca el ``quote_id``.
@@ -441,6 +441,26 @@ def complete_quote(quote_id: str):
     except Exception:
         logger.exception("Error completando cotización")
         raise InternalServerError("Error completando cotización")
+
+
+@app.post("/api/v1/quotes/<quote_id>/order")
+@tracer.capture_method
+def create_order(quote_id: str):
+    """Crea el pedido (impago) desde el Draft Order y envía el cobro al cliente."""
+    try:
+        user = _require_negotiator()
+        _ensure_quote_in_scope(quote_id, user)
+        data = quote_service.create_order_and_send_payment(quote_id)
+        return {"statusCode": 200, "message": "OK", "data": data}
+    except LookupError as e:
+        raise NotFoundError(str(e))
+    except ValueError as e:
+        raise BadRequestError(str(e))
+    except (UnauthorizedError, ForbiddenError, NotFoundError):
+        raise
+    except Exception:
+        logger.exception("Error creando el pedido de la cotización")
+        raise InternalServerError("Error creando el pedido de la cotización")
 
 
 @app.patch("/api/v1/quotes/<quote_id>")

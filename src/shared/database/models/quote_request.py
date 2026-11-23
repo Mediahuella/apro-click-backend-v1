@@ -229,6 +229,11 @@ class QuoteRequestLine(Base, TimestampMixin, DictMixin):
     currency: Mapped[str] = mapped_column(
         String(8), nullable=False, default="CLP", server_default="CLP"
     )
+    #: Línea del pedido de Shopify que corresponde a esta línea
+    #: (``gid://shopify/LineItem/...``). Se enlaza al editar una cotización que
+    #: ya es pedido, para propagar cantidades y precios con la edición de
+    #: pedidos de Shopify. ``NULL`` = todavía sin enlazar.
+    order_line_item_gid: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     quote = relationship("QuoteRequest", back_populates="lines")
 

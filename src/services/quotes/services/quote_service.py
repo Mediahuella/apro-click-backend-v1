@@ -62,6 +62,7 @@ from notifications.sqs_publisher import (  # noqa: E402
 )
 from services import apro_ia_client  # noqa: E402
 from services import draft_order_service  # noqa: E402
+from services import order_edit_service  # noqa: E402
 from services import quote_pdf_service  # noqa: E402
 from utils.cognito_quote_access import (  # noqa: E402
     accessible_company_uuids,
@@ -105,6 +106,10 @@ def pdf_email_url(quote_id: str) -> str:
 #: Estados en que la cotización se puede pagar: ya tiene Draft Order
 #: negociado y todavía no se convirtió en pedido.
 PAYABLE_STATUSES = ("COTIZADA", "INVOICE_SENT")
+
+#: Estados con pedido en Shopify en los que «Actualizar cotización» edita el
+#: pedido (``order_edit_service``) en vez del Draft Order, que ya se completó.
+ORDER_EDITABLE_STATUSES = ("ACEPTADA", "PAGO_RECHAZADO")
 
 
 def pay_url(quote_id: str) -> str:
@@ -688,13 +693,48 @@ def get_quote(
         pedidos = sync_completed_drafts(session, [quote]) if sync_order else {}
         if pedidos:
             session.flush()
+        edicion = (
+            _estado_edicion_pedido(session, quote)
+            if sync_order and user is not None
+            else None
+        )
         data = _enrich(quote.to_dict())
+        if edicion is not None:
+            data.update(edicion)
         _attach_seller(session, [data])
         _attach_contact(session, [data])
         _attach_order(session, [data], pedidos)
-        if pedidos:
+        if pedidos or (edicion or {}).get("_enlazadas"):
             session.commit()
+        data.pop("_enlazadas", None)
         return data
+
+
+def _estado_edicion_pedido(session: Session, quote: QuoteRequest) -> dict[str, Any] | None:
+    """Si la cotización ya es pedido, informa si Shopify permite editarlo.
+
+    Devuelve ``order_editable`` + ``order_edit_blockers`` para el panel y, de
+    paso, enlaza las líneas de la cotización con las del pedido. Best-effort:
+    si Shopify falla, no se informa nada y el detalle se muestra igual.
+    """
+    if not quote.order_gid or quote.status not in ORDER_EDITABLE_STATUSES:
+        return None
+    try:
+        estado = order_edit_service.fetch_order_state(session, quote)
+        enlazadas = order_edit_service.link_lines(quote, estado["line_items"])
+        if enlazadas:
+            session.flush()
+        return {
+            "order_editable": estado["editable"],
+            "order_edit_blockers": estado["errors"],
+            "_enlazadas": enlazadas,
+        }
+    except Exception:
+        logger.warning(
+            "No se pudo consultar si el pedido de la cotización es editable",
+            extra={"quote_id": str(quote.id), "order_gid": quote.order_gid},
+        )
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -888,7 +928,9 @@ def _create_quote_from_apro_ia_payload(
                 sku=variant.get("sku") or sku,
                 title=title,
                 quantity=qty,
-                on_demand=False,
+                on_demand=draft_order_service.is_on_demand(
+                    draft_order_service.variant_stock(variant), qty
+                ),
                 negotiated_unit_price=_to_decimal(p.get("price")),
                 comment=_line_comment(_apro_ia_product_comment(p)),
                 currency="CLP",
@@ -1003,6 +1045,7 @@ def _sync_lines_from_apro_ia_products(
     shop_domain: str | None = None
     token: str | None = None
     next_num = max((ln.line_number for ln in quote.lines), default=0) + 1
+    qty_changed: list[QuoteRequestLine] = []
 
     for p in products:
         if not isinstance(p, dict):
@@ -1027,6 +1070,7 @@ def _sync_lines_from_apro_ia_products(
                 existing.comment = _line_comment(_apro_ia_product_comment(p))
             if existing.quantity != qty:
                 existing.quantity = qty
+                qty_changed.append(existing)
                 changed = True
             if price is not None and existing.negotiated_unit_price != price:
                 existing.negotiated_unit_price = price
@@ -1061,7 +1105,9 @@ def _sync_lines_from_apro_ia_products(
             sku=variant.get("sku") or sku,
             title=title or variant.get("displayName") or sku,
             quantity=qty,
-            on_demand=False,
+            on_demand=draft_order_service.is_on_demand(
+                draft_order_service.variant_stock(variant), qty
+            ),
             negotiated_unit_price=price,
             comment=_line_comment(_apro_ia_product_comment(p)),
             currency="CLP",
@@ -1070,6 +1116,8 @@ def _sync_lines_from_apro_ia_products(
         quote.lines.append(new_line)
         next_num += 1
         changed = True
+
+    _refresh_on_demand(session, quote, qty_changed)
 
     # Líneas que ya no vienen en products[] — APRO IA quitó ese producto.
     for sku_key, ln in list(by_sku.items()):
@@ -1818,6 +1866,35 @@ def _load_for_negotiation(session: Session, quote_id: str) -> QuoteRequest:
     return quote
 
 
+def _refresh_on_demand(
+    session, quote: QuoteRequest, lines: list[QuoteRequestLine]
+) -> None:
+    """Recalcula «a pedido» de las líneas cuya cantidad cambió.
+
+    Misma regla que la tienda (``draft_order_service.is_on_demand``): subir la
+    cantidad por sobre el stock deja la línea a pedido, y bajarla puede
+    quitárselo. Best-effort: si Shopify falla, las líneas conservan su marca.
+    """
+    if not lines:
+        return
+    try:
+        shop_domain, token = resolve_store_token(session, quote.shop_domain)
+        stocks = draft_order_service.fetch_variants_stock(
+            shop_domain, token, [ln.variant_gid for ln in lines]
+        )
+    except Exception:  # noqa: BLE001 — la marca es informativa
+        logger.exception(
+            "No se pudo recalcular «a pedido» de la cotización",
+            extra={"quote_id": str(quote.id)},
+        )
+        return
+    for ln in lines:
+        if ln.variant_gid in stocks:
+            ln.on_demand = draft_order_service.is_on_demand(
+                stocks[ln.variant_gid], ln.quantity
+            )
+
+
 #: Tope del comentario por línea: es una nota, no un documento.
 LINE_COMMENT_MAX_LEN = 1000
 
@@ -1845,14 +1922,88 @@ def _only_line_comments(body: dict[str, Any]) -> bool:
     return all(isinstance(rl, dict) and set(rl) <= {"id", "comment"} for rl in lines)
 
 
+def _edita_pedido(quote: QuoteRequest, body: dict[str, Any]) -> bool:
+    """El PATCH debe propagarse al pedido de Shopify (cotización ya aceptada)."""
+    return (
+        bool(quote.order_gid)
+        and quote.status in ORDER_EDITABLE_STATUSES
+        and not _only_line_comments(body)
+    )
+
+
+def _cambios_pedido(
+    quote: QuoteRequest,
+    antes: dict[str, tuple[int, Decimal | None, str | None]],
+    envio_antes: dict | None,
+) -> order_edit_service.OrderChanges:
+    """Compara la cotización con la foto previa al PATCH y arma los cambios."""
+    cambios = order_edit_service.OrderChanges()
+    vigentes = {str(ln.id): ln for ln in quote.lines}
+    for lid, (_, _, gid) in antes.items():
+        if lid not in vigentes and gid:
+            cambios.removed_line_item_gids.append(gid)
+    for lid, ln in vigentes.items():
+        previa = antes.get(lid)
+        if previa is None:
+            cambios.added.append(ln)
+            continue
+        qty, precio, _ = previa
+        cambio = ln.quantity != qty or (
+            ln.negotiated_unit_price is not None and ln.negotiated_unit_price != precio
+        )
+        if not ln.order_line_item_gid:
+            # Producto de la cotización que no está en el pedido (p. ej. el
+            # cliente lo quitó en el checkout): solo se agrega si se tocó.
+            if cambio:
+                cambios.added.append(ln)
+            continue
+        if ln.quantity != qty:
+            cambios.quantity.append(ln)
+        if ln.negotiated_unit_price is not None and ln.negotiated_unit_price != precio:
+            cambios.price.append(ln)
+    cambios.shipping = _clave_envio(quote.shipping_line) != _clave_envio(envio_antes)
+    return cambios
+
+
+def _clave_envio(sl: Any) -> tuple[str, Decimal] | None:
+    """Envío comparable: ``1000`` y ``1000.00`` son el mismo monto."""
+    if not isinstance(sl, dict) or not sl:
+        return None
+    try:
+        return (str(sl.get("title") or "").strip(), Decimal(str(sl.get("price"))))
+    except (InvalidOperation, ValueError):
+        return None
+
+
 def update_quote_lines(quote_id: str, body: dict[str, Any]) -> dict[str, Any]:
     """SALES fija precios netos / descuentos, cantidades y líneas por línea y condiciones."""
     with get_session() as session:
         quote = _load_for_negotiation(session, quote_id)
         by_id = {str(ln.id): ln for ln in quote.lines}
 
+        # Cotización que ya es pedido: los cambios van al pedido de Shopify.
+        # Se valida antes de tocar nada que Shopify permita editarlo y se
+        # enlazan las líneas, para saber qué línea del pedido es cada una.
+        editar_pedido = _edita_pedido(quote, body)
+        antes: dict[str, tuple[int, Decimal | None, str | None]] = {}
+        envio_antes: dict | None = None
+        if editar_pedido:
+            estado = order_edit_service.fetch_order_state(session, quote)
+            if not estado["editable"]:
+                motivo = "; ".join(estado["errors"]) or "Shopify no lo permite"
+                raise ValueError(
+                    f"El pedido {estado['name'] or ''} ya no se puede editar: {motivo}".replace("  ", " ")
+                )
+            order_edit_service.link_lines(quote, estado["line_items"])
+            antes = {
+                str(ln.id): (ln.quantity, ln.negotiated_unit_price, ln.order_line_item_gid)
+                for ln in quote.lines
+            }
+            envio_antes = dict(quote.shipping_line) if isinstance(quote.shipping_line, dict) else None
+
         # Actualizar líneas existentes (precio, descuento, cantidad)
         lines_to_delete: list[QuoteRequestLine] = []
+        qty_changed: list[QuoteRequestLine] = []
         for rl in (body.get("lines") or []):
             if not isinstance(rl, dict):
                 continue
@@ -1873,12 +2024,16 @@ def update_quote_lines(quote_id: str, body: dict[str, Any]) -> dict[str, Any]:
                     qty = ln.quantity
                 if qty <= 0:
                     lines_to_delete.append(ln)
-                else:
+                elif qty != ln.quantity:
                     ln.quantity = qty
+                    qty_changed.append(ln)
 
         for ln in lines_to_delete:
             quote.lines.remove(ln)
             session.delete(ln)
+        _refresh_on_demand(
+            session, quote, [ln for ln in qty_changed if ln not in lines_to_delete]
+        )
 
         # Agregar nuevas líneas por SKU
         new_lines_raw = body.get("new_lines") or []
@@ -1911,7 +2066,9 @@ def update_quote_lines(quote_id: str, body: dict[str, Any]) -> dict[str, Any]:
                     sku=variant.get("sku") or sku,
                     title=title,
                     quantity=qty,
-                    on_demand=False,
+                    on_demand=draft_order_service.is_on_demand(
+                        draft_order_service.variant_stock(variant), qty
+                    ),
                     negotiated_unit_price=_to_decimal(nl.get("negotiated_unit_price")),
                     comment=_line_comment(nl.get("comment")),
                     currency=default_currency,
@@ -1960,6 +2117,17 @@ def update_quote_lines(quote_id: str, body: dict[str, Any]) -> dict[str, Any]:
             ):
                 _sync_apro_ia_and_pdf(session, quote)
             result = quote.to_dict()
+            session.commit()
+            return result
+        if editar_pedido:
+            session.flush()
+            cambios = _cambios_pedido(quote, antes, envio_antes)
+            # Si Shopify rechaza la edición se lanza ValueError y no se guarda nada.
+            edicion = order_edit_service.apply_changes(session, quote, cambios)
+            if quote.folio:
+                _sync_apro_ia_and_pdf(session, quote)
+            result = quote.to_dict()
+            result["order_edit"] = edicion or None
             session.commit()
             return result
         # Si ya tiene Draft Order, actualizarlo con los nuevos precios/envío.
@@ -2247,6 +2415,57 @@ def complete(quote_id: str) -> dict[str, Any]:
         result = quote.to_dict()
         result["draft_order"] = draft
         session.commit()
+        return result
+
+
+def create_order_and_send_payment(quote_id: str) -> dict[str, Any]:
+    """Crea el pedido de la cotización y le manda al cliente el cobro.
+
+    1. Completa el Draft Order con ``paymentPending`` → el pedido nace
+       **impago** en Shopify y la cotización pasa a ``ACEPTADA``.
+    2. ``orderInvoiceSend``: Shopify envía al cliente el correo con el link
+       para pagar ese pedido.
+
+    El pedido se guarda antes de enviar el correo: si el envío falla, el
+    pedido no se pierde y la respuesta trae ``payment_sent: false`` con el
+    motivo. Volver a llamar con el pedido ya creado solo reenvía el cobro.
+    """
+    with get_session() as session:
+        quote = _load_for_negotiation(session, quote_id)
+        if not quote.order_gid:
+            if not quote.draft_order_gid:
+                raise ValueError(
+                    "Primero hay que crear la cotización (Draft Order) para generar el pedido"
+                )
+            if quote.status not in PAYABLE_STATUSES:
+                raise ValueError("La cotización no está en un estado que permita crear el pedido")
+            draft = draft_order_service.complete_quote(session, quote, payment_pending=True)
+            if not quote.order_gid:
+                raise ValueError("Shopify no devolvió el pedido creado")
+            quote.status = "ACEPTADA"
+            order_name = ((draft.get("order") or {}).get("name")) or None
+            session.commit()
+        else:
+            order_name = None
+            if quote.status not in ("ACEPTADA", *PAYABLE_STATUSES):
+                raise ValueError("La cotización no está en un estado que permita cobrar el pedido")
+
+        payment_sent = True
+        payment_error: str | None = None
+        try:
+            order = draft_order_service.send_order_invoice(session, quote)
+            order_name = order.get("name") or order_name
+        except Exception as e:
+            payment_sent = False
+            payment_error = str(e)
+            logger.exception(
+                "Pedido creado pero falló el envío del cobro al cliente",
+                extra={"quote_id": str(quote.id), "order_gid": quote.order_gid},
+            )
+        result = quote.to_dict()
+        result["order_name"] = order_name
+        result["payment_sent"] = payment_sent
+        result["payment_error"] = payment_error
         return result
 
 

@@ -45,6 +45,7 @@ from shopify.companies import (  # noqa: E402
     normalize_company_gid,
 )
 from shopify.graphql import format_user_errors, graphql_call, shopify_api_version  # noqa: E402
+from shopify.billing_attributes import atributos_pedido  # noqa: E402
 from shopify.store import resolve_store_token  # noqa: E402
 
 logger = Logger()
@@ -202,7 +203,19 @@ query variantePorSKU($query: String!) {
         displayName
         price
         product { title }
+        stock: metafield(namespace: "aproclick", key: "stock") { value }
       }
+    }
+  }
+}
+"""
+
+_VARIANTS_STOCK = """
+query stockVariantes($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on ProductVariant {
+      id
+      stock: metafield(namespace: "aproclick", key: "stock") { value }
     }
   }
 }
@@ -238,6 +251,15 @@ _DRAFT_ORDER_COMPLETE = """
 mutation completarDraft($id: ID!, $paymentPending: Boolean) {
   draftOrderComplete(id: $id, paymentPending: $paymentPending) {
     draftOrder { id status order { id name } }
+    userErrors { field message }
+  }
+}
+"""
+
+_ORDER_INVOICE_SEND = """
+mutation enviarCobroPedido($id: ID!) {
+  orderInvoiceSend(id: $id) {
+    order { id name email }
     userErrors { field message }
   }
 }
@@ -351,6 +373,41 @@ def resolve_variant_by_sku(shop_domain: str, token: str, sku: str) -> dict | Non
     except Exception as e:
         logger.warning("No se pudo resolver variant por SKU", sku=sku, error=str(e))
         return None
+
+
+def variant_stock(node: dict | None) -> int | None:
+    """Stock del metafield ``aproclick.stock`` de un nodo ProductVariant (None = sin dato)."""
+    raw = ((node or {}).get("stock") or {}).get("value")
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def is_on_demand(stock: int | None, quantity: int) -> bool:
+    """Misma regla que la tienda (``CartQuoteModal.isOnDemand``): sin dato de
+    stock, stock ``<= 0`` o cantidad mayor al stock = a pedido."""
+    if stock is None or stock <= 0:
+        return True
+    return quantity > stock
+
+
+def fetch_variants_stock(
+    shop_domain: str, token: str, variant_gids: list[str]
+) -> dict[str, int | None]:
+    """Stock (``aproclick.stock``) por GID de variante, en lotes de 100.
+
+    Una variante que Shopify no devuelve (borrada) queda fuera del dict: quien
+    llama conserva lo que tenía en vez de marcarla a pedido por error.
+    """
+    out: dict[str, int | None] = {}
+    gids = [g for g in dict.fromkeys(variant_gids) if g]
+    for i in range(0, len(gids), 100):
+        data = graphql_call(shop_domain, token, _VARIANTS_STOCK, {"ids": gids[i : i + 100]})
+        for node in data.get("nodes") or []:
+            if isinstance(node, dict) and node.get("id"):
+                out[node["id"]] = variant_stock(node)
+    return out
 
 
 def _fetch_location_mailing_address(
@@ -599,6 +656,34 @@ def fetch_drafts_state(session: Session, shop_domain: str, draft_gids: list[str]
     return out
 
 
+def _poner_atributos_facturacion(
+    session: Session, shop_domain: str, token: str, quote: QuoteRequest
+) -> None:
+    """Deja en el Draft Order los datos de facturación que escribe el checkout.
+
+    Completar el draft desde el backend no pasa por el checkout, así que la
+    extensión ``manejo-factura`` no corre y el pedido nacería sin ``Rut``,
+    ``Razon Social``, etc. (pedidos #1161 y #1162). El pedido hereda los
+    ``customAttributes`` del draft. Si la empresa no está en el CRM, no se toca.
+    """
+    atributos = atributos_pedido(session, quote.shopify_company_id or "")
+    if not atributos:
+        logger.warning(
+            "Pedido desde cotización sin datos de facturación: empresa no encontrada en el CRM",
+            extra={"quote_id": str(quote.id), "shopify_company_id": quote.shopify_company_id},
+        )
+        return
+    data = graphql_call(
+        shop_domain,
+        token,
+        _DRAFT_ORDER_UPDATE,
+        {"id": quote.draft_order_gid, "input": {"customAttributes": atributos}},
+    )
+    errs = (data.get("draftOrderUpdate") or {}).get("userErrors") or []
+    if errs:
+        raise ValueError(f"draftOrderUpdate (datos de facturación): {format_user_errors(errs)}")
+
+
 def complete_quote(
     session: Session, quote: QuoteRequest, *, payment_pending: bool = True
 ) -> dict:
@@ -617,6 +702,7 @@ def complete_quote(
     if not quote.draft_order_gid:
         raise ValueError("La cotización no tiene Draft Order asociado")
     shop_domain, token = resolve_store_token(session, quote.shop_domain)
+    _poner_atributos_facturacion(session, shop_domain, token, quote)
     data = graphql_call(
         shop_domain,
         token,
@@ -632,6 +718,23 @@ def complete_quote(
     if order.get("id"):
         quote.order_gid = order["id"]
     return draft
+
+
+def send_order_invoice(session: Session, quote: QuoteRequest) -> dict:
+    """Envía al cliente el correo de cobro del pedido (``orderInvoiceSend``).
+
+    Es el aviso de Shopify con el link para pagar el saldo pendiente de un
+    pedido ya creado; va al email del pedido (el cliente del Draft Order).
+    """
+    if not quote.order_gid:
+        raise ValueError("La cotización no tiene pedido asociado")
+    shop_domain, token = resolve_store_token(session, quote.shop_domain)
+    data = graphql_call(shop_domain, token, _ORDER_INVOICE_SEND, {"id": quote.order_gid})
+    result = data.get("orderInvoiceSend") or {}
+    errs = result.get("userErrors") or []
+    if errs:
+        raise ValueError(f"orderInvoiceSend: {format_user_errors(errs)}")
+    return result.get("order") or {}
 
 
 def mark_order_paid(
