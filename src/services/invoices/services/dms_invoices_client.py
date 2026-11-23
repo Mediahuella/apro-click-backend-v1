@@ -78,7 +78,7 @@ def consultar_facturas_por_ocs(
     ``"not_found"`` (el DMS no tiene documentos todavía) o ``"error"``.
     """
 
-    def _one(oc: dict[str, str]) -> dict[str, Any]:
+    def _one(oc: dict[str, str]) -> list[dict[str, Any]]:
         base = {
             "quote_folio": oc.get("quote_folio"),
             "oc_folio": oc.get("oc_folio"),
@@ -86,14 +86,31 @@ def consultar_facturas_por_ocs(
         }
         try:
             data = consultar_factura_por_oc(oc["oc_folio"], rut, timeout=timeout)
-            return {**base, "status": "found", "invoice": data}
         except LookupError:
-            return {**base, "status": "not_found", "invoice": None}
+            return [{**base, "status": "not_found", "invoice": None}]
         except Exception:
             logger.exception(f"Error consultando OC {oc.get('oc_folio')} en DMS")
-            return {**base, "status": "error", "invoice": None}
+            return [{**base, "status": "error", "invoice": None}]
+        facturas = normalizar_facturas(data)
+        if not facturas:
+            return [{**base, "status": "not_found", "invoice": None}]
+        return [{**base, "status": "found", "invoice": f} for f in facturas]
 
     if not ocs:
         return []
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        return list(pool.map(_one, ocs))
+        return [item for items in pool.map(_one, ocs) for item in items]
+
+
+def normalizar_facturas(data: Any) -> list[dict[str, Any]]:
+    """Facturas de una OC como lista de objetos ``{folio, date, invoiceUrl, …}``.
+
+    El DMS responde una **lista** (una OC puede tener varias facturas), pero los
+    consumidores esperan un objeto por item: cada factura sale como un item
+    propio. Se acepta también un objeto suelto por si el DMS lo devuelve así.
+    """
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        return []
+    return [f for f in data if isinstance(f, dict) and f.get("invoiceUrl")]
