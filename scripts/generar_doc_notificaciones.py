@@ -51,8 +51,13 @@ def _capturar(fn, /, **kwargs) -> tuple[list[str], str, str]:
     return capturado[0]
 
 
+def _cognito(fn, *args) -> tuple[str, str]:
+    """Correos de Cognito: devuelven (asunto, html) en vez de enviar por SES."""
+    return fn(*args)
+
+
 def correos() -> list[dict]:
-    """Las once notificaciones, en el orden de los tres flujos de negocio."""
+    """Las notificaciones, en el orden de los flujos de negocio (más los accesos de Cognito)."""
     return [
         {
             "grupo": "Alta de empresa",
@@ -61,7 +66,7 @@ def correos() -> list[dict]:
             "publico": "equipo",
             "disparador": "Una empresa envía el formulario de registro B2B desde la tienda.",
             "destinatarios": "Todos los SUPERADMIN y ADMIN con cuenta activa.",
-            "boton": "Revisar en el panel",
+            "boton": "Revisar solicitud",
             "cuerpo": "Empresa, RUT, nombre y correo del contacto, e ID de la solicitud.",
             "nota": None,
             "captura": _capturar(
@@ -81,8 +86,8 @@ def correos() -> list[dict]:
             "publico": "cliente",
             "disparador": "Un admin aprueba la solicitud. Sale después de crear la empresa en Shopify.",
             "destinatarios": "El contacto que hizo el registro.",
-            "boton": "Ir a la tienda",
-            "cuerpo": "Bienvenida con el nombre del contacto y de la empresa, el aviso de que ya puede ver precios B2B, el vendedor asignado y, si la empresa quedó al contado, el botón «Solicitar crédito» con el link de APRO.",
+            "boton": "Ir a AproClick",
+            "cuerpo": "Bienvenida con el nombre del contacto y de la empresa, el aviso de que ya ve su precio empresa, tres pasos para partir, el vendedor asignado y, si la empresa quedó al contado, el botón «Solicitar crédito» con el link de APRO.",
             "nota": "El botón lleva un link estable de Apro Click que, al hacer clic, pide a APRO un link recién generado (con el código SAP del vendedor) y redirige: APRO invalida el link anterior cada vez que entrega otro. Si la empresa ya tiene crédito en APRO, el bloque de crédito no aparece; sin vendedor asignado tampoco aparece su nombre.",
             "captura": _capturar(
                 ses.notify_approval,
@@ -118,7 +123,7 @@ def correos() -> list[dict]:
             "publico": "equipo",
             "disparador": "Un cliente pide cotizar desde el carrito. Se envía siempre, antes de intentar armar la cotización.",
             "destinatarios": "El vendedor asignado a la empresa (si lo tiene y está activo) y todos los SUPERADMIN y ADMIN activos.",
-            "boton": "Revisar en el panel",
+            "boton": "Revisar cotización",
             "cuerpo": "Empresa, cantidad de productos, contacto que la pidió e ID de la cotización.",
             "nota": None,
             "captura": _capturar(
@@ -316,7 +321,7 @@ def correos() -> list[dict]:
             "publico": "cliente",
             "disparador": "APRO aprueba el crédito de la empresa: la empresa pasa de pago directo a crédito, por el webhook de estado de crédito o por la sincronización diaria con APRO.",
             "destinatarios": "Todos los contactos con email de la empresa, el principal primero, sin repetir.",
-            "boton": "Comprar en Apro Click",
+            "boton": "Comprar en AproClick",
             "cuerpo": "Empresa y los tres pasos para pagar con «Crédito Apro» en el checkout.",
             "nota": "Sale una sola vez por aprobación: un reenvío de «aprobada» a una empresa que ya tenía crédito no vuelve a avisar. Si el crédito se anula y después se aprueba de nuevo, sí se avisa otra vez.",
             "captura": _capturar(
@@ -325,6 +330,34 @@ def correos() -> list[dict]:
                 contact_name=CONTACTO,
                 company_name=EMPRESA,
             ),
+        },
+        {
+            "grupo": "Accesos",
+            "titulo": "Invitación con clave temporal",
+            "clave": "cognito_invitacion",
+            "publico": "equipo",
+            "disparador": "Un SUPERADMIN o ADMIN crea un usuario en el panel. Lo envía Cognito (trigger CustomMessage del stack auth), no la cola de notificaciones.",
+            "destinatarios": "El usuario nuevo.",
+            "boton": "Ingresar al panel",
+            "cuerpo": "Usuario y clave temporal (vence en 7 días). Al rol «Conector IA» le explica cómo conectar el MCP, sin botón al panel.",
+            "nota": "Cognito reemplaza {username} y {####} al enviar; si el trigger falla, sale el texto por defecto de Cognito.",
+            "captura": ([EMAIL], *_cognito(ses.cognito_invitacion, CONTACTO, "ADMIN")),
+            "variante": {"etiqueta": "Rol «Conector IA» (MCP)",
+                         "captura": ([EMAIL], *_cognito(ses.cognito_invitacion, CONTACTO, "MCP"))},
+        },
+        {
+            "grupo": "Accesos",
+            "titulo": "Código para restablecer la clave",
+            "clave": "cognito_restablecer_clave",
+            "publico": "equipo",
+            "disparador": "Alguien pide restablecer su clave desde el panel («¿Olvidaste tu contraseña?») o desde la página de login del Conector IA.",
+            "destinatarios": "El usuario que lo pidió.",
+            "boton": "Restablecer mi clave",
+            "cuerpo": "Código de verificación (vence en 1 hora). Desde el Conector IA, el texto remite a esa página y no lleva botón.",
+            "nota": None,
+            "captura": ([EMAIL], *_cognito(ses.cognito_restablecer_clave, EMAIL, None)),
+            "variante": {"etiqueta": "Pedido desde el Conector IA",
+                         "captura": ([EMAIL], *_cognito(ses.cognito_restablecer_clave, EMAIL, "mcp"))},
         },
     ]
 
@@ -417,7 +450,7 @@ def construir() -> str:
 
     filas = "".join(_fila(c) for c in datos)
     grupos = ""
-    for nombre in ("Alta de empresa", "Cotizaciones y pagos", "Crédito Apro"):
+    for nombre in ("Alta de empresa", "Cotizaciones y pagos", "Crédito Apro", "Accesos"):
         del_grupo = [c for c in datos if c["grupo"] == nombre]
         fichas = "".join(_ficha(c) for c in del_grupo)
         grupos += f"""
@@ -450,11 +483,11 @@ def construir() -> str:
     <div class="eyebrow">Apro Click · Referencia interna</div>
     <h1>Correos que envía la plataforma</h1>
     <p class="lede">
-      Las once notificaciones automáticas de Apro Click: qué las dispara, a quién llegan
+      Los {len(datos)} correos automáticos de Apro Click: qué los dispara, a quién llegan
       y cómo se ven. Ningún correo se envía fuera de esta lista.
     </p>
     <div class="meta-row">
-      <span>Remitente <b>Apro Click &lt;no-reply@aproclick.cl&gt;</b></span>
+      <span>Remitente <b>AproClick &lt;no-reply@aproclick.cl&gt;</b></span>
       <span>Envío <b>AWS SES · us-east-1</b></span>
       <span>Generado <b>{hoy}</b></span>
     </div>
@@ -491,7 +524,7 @@ def construir() -> str:
   </section>
 
   <section>
-    <h2>Las once notificaciones</h2>
+    <h2>Los {len(datos)} correos</h2>
     <div class="scroll">
       <table>
         <thead>
@@ -514,7 +547,7 @@ def construir() -> str:
 
   <section>
     <h2>Ficha de cada correo</h2>
-    <p class="ayuda">Cada ficha trae el correo real adentro: abrí <b>Ver el correo</b> para verlo tal como llega a la bandeja.</p>
+    <p class="ayuda">Cada ficha trae el correo real adentro: abre <b>Ver el correo</b> para verlo tal como llega a la bandeja.</p>
 {grupos}
   </section>
 
@@ -535,7 +568,7 @@ def construir() -> str:
             </div>
             <div class="campo">
               <dt>Todos los correos comparten el mismo diseño</dt>
-              <dd>Logo arriba, contenido, botón de acción y pie. Cambiar la plantilla los cambia todos a la vez.</dd>
+              <dd>Cabecera con los logos de AproClick y APRO, una franja de estado en los avisos internos, contenido, botón de acción y pie. Cambiar la plantilla los cambia todos a la vez.</dd>
             </div>
             <div class="campo">
               <dt>Un correo que no llega no rompe nada</dt>

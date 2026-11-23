@@ -1,8 +1,17 @@
-"""Envío de emails vía AWS SES — utilidad compartida entre servicios."""
+"""Envío de emails vía AWS SES — utilidad compartida entre servicios.
+
+Los correos usan la plantilla de AproClick de noviembre de 2026
+(`docs/correos-aproclick.html`): cabecera grafito con los logos de AproClick y
+APRO, franja de estado en los avisos internos, contenido en tablas con estilos
+en línea (600 px) y pie grafito. Cada ``notify_*`` arma su contenido con los
+componentes de abajo (``_antetitulo``, ``_titulo``, ``_datos``, ``_boton``…) y
+lo envuelve con ``_correo``.
+"""
 from __future__ import annotations
 
 import logging
 import os
+from datetime import datetime
 from functools import lru_cache
 from html import escape
 
@@ -12,12 +21,62 @@ from botocore.exceptions import ClientError
 logger = logging.getLogger(__name__)
 
 
+# ---------------------------------------------------------------------------
+# Identidad visual
+# ---------------------------------------------------------------------------
+#: Logo blanco de AproClick para la cabecera y el pie grafito (Shopify Files).
+LOGO_APROCLICK_BLANCO_URL = (
+    "https://cdn.shopify.com/s/files/1/0940/5399/0584/files/Logo_AproClick_email_blanco.png?v=1795463040"
+)
+#: Logo verde de APRO para «Un portal de» en la cabecera (Shopify Files).
+LOGO_APRO_VERDE_URL = (
+    "https://cdn.shopify.com/s/files/1/0940/5399/0584/files/Logo_Apro_email_verde.png?v=1795463041"
+)
+#: Dominio del panel en Amplify (app d3izi7o15twsib). admin.aproclick.cl no existe en DNS.
+ADMIN_PANEL_URL = "https://aproclick.mediahuella.com"
+STORE_URL = "https://www.aproclick.cl"
+#: Página de pedidos y cotizaciones del cliente (Shopify redirige a la cuenta).
+STORE_ACCOUNT_URL = f"{STORE_URL}/account"
+
+MORADO = "#8448B8"
+MORADO_OSCURO = "#6E3A9C"
+MORADO_CLARO = "#EBDDF6"
+FONDO = "#F6F0FB"
+FONDO_CAJA = "#FBF8FE"
+GRAFITO = "#25272C"
+TEXTO = "#1E1F25"
+TEXTO_SUAVE = "#5F5B6A"
+BORDE_TARJETA = "#E7E3EE"
+PIE_TEXTO = "#B9B6C0"
+PIE_ENLACE = "#D9C2EC"
+
+FUENTE_TITULO = "Roboto,'Helvetica Neue',Helvetica,Arial,sans-serif"
+FUENTE_TEXTO = "'Open Sans','Helvetica Neue',Helvetica,Arial,sans-serif"
+FUENTE_MONO = "Menlo,Consolas,'Courier New',monospace"
+
+#: Tonos de la franja de estado y de las etiquetas: (fondo, texto).
+TONOS = {
+    "info": (MORADO_CLARO, MORADO_OSCURO),
+    "ok": ("#E3F4EA", "#1E7B4C"),
+    "error": ("#FDECEA", "#B42318"),
+    "pendiente": ("#FFF4E0", "#A35F00"),
+}
+
+#: Motivo de envío que va en el pie, según quién recibe el correo.
+PIE_CLIENTE = "Recibiste este correo porque tu cuenta o solicitud está vinculada a AproClick."
+PIE_ADMINS = "Recibes este aviso porque tu usuario del panel tiene rol ADMIN o SUPERADMIN."
+PIE_EQUIPO = (
+    "Recibes este aviso porque tu usuario del panel tiene rol ADMIN o SUPERADMIN, "
+    "o porque eres el vendedor asignado a esta empresa."
+)
+PIE_ACCESO = "Recibiste este correo porque se pidió un acceso con tu correo en AproClick."
+
+# Constantes de la plantilla anterior. Siguen aquí porque las usan la página de
+# login del conector MCP (`services/mcp/services/login_page.py`) y la campaña
+# `scripts/campana_credito_apro.py`, que todavía no se pasaron al diseño nuevo.
 LOGO_URL = "https://cdn.shopify.com/s/files/1/0940/5399/0584/files/Logo_AProClick-Black_48.png?v=1778514883"
-#: Logo de APRO (verde sobre transparente) para el pie «Un portal de:».
 LOGO_APRO_URL = "https://cdn.shopify.com/s/files/1/0940/5399/0584/files/Logo_Apro_email.png?v=1790600979"
-ADMIN_PANEL_URL = "https://admin.aproclick.cl"
 BRAND_PRIMARY = "#0B5FFF"
-#: Morado de Apro Click (el «Click» del logo): color de los botones de todos los correos.
 BRAND_BUTTON = "#AC71C7"
 BRAND_DARK = "#0A1A2F"
 BG_PAGE = "#F4F6FB"
@@ -33,100 +92,417 @@ def _ses():
     return boto3.client("ses", region_name=region)
 
 
+# ---------------------------------------------------------------------------
+# Armazón del correo
+# ---------------------------------------------------------------------------
+_ESTILOS_MOVIL = """
+  body { margin:0; padding:0; }
+  img { border:0; outline:none; text-decoration:none; }
+  table { border-collapse:separate; }
+  @media (max-width:620px) {
+    .fuera { padding:0 !important; }
+    .tarjeta, .esq { border-radius:0 !important; }
+    .tarjeta { border-left:0 !important; border-right:0 !important; }
+    .px { padding-left:22px !important; padding-right:22px !important; }
+    .h1 { font-size:27px !important; }
+    .h1-chico { font-size:22px !important; }
+    .boton, .boton td { width:100% !important; }
+    .boton a { display:block !important; padding-left:12px !important; padding-right:12px !important; }
+    .dato-l, .dato-v { display:block !important; width:auto !important; }
+    .dato-l { padding-bottom:0 !important; border-bottom:0 !important; }
+    .dato-v { padding-top:2px !important; }
+    .portal-txt { display:none !important; }
+  }
+"""
+
+#: Relleno tras el texto de vista previa: evita que el cliente de correo
+#: complete la vista previa con el texto del cuerpo.
+_RELLENO_PREVIA = "&#847;&zwnj;&nbsp;" * 60
+
+
+def _correo(
+    *,
+    asunto: str,
+    previa: str,
+    contenido: str,
+    pie: str = PIE_CLIENTE,
+    aviso: tuple[str, str] | None = None,
+) -> str:
+    """Envuelve ``contenido`` en el armazón de AproClick.
+
+    ``aviso`` = ``(tono, texto)`` pone bajo la cabecera la franja de estado de
+    los avisos internos (tonos en ``TONOS``); sin él va la línea morada de los
+    correos al cliente. ``pie`` es el motivo de envío que se lee al final.
+    """
+    if aviso:
+        tono, texto_aviso = aviso
+        fondo, color = TONOS[tono]
+        franja = (
+            f'<tr><td class="px" bgcolor="{fondo}" style="background:{fondo};padding:11px 36px;'
+            f"font-family:{FUENTE_TEXTO};font-size:13px;line-height:1.4;font-weight:700;color:{color};\">"
+            f'<span style="font-size:10px;">&#9679;</span>&nbsp; {escape(texto_aviso)}</td></tr>'
+        )
+    else:
+        franja = (
+            f'<tr><td bgcolor="{MORADO}" height="4" style="background:{MORADO};height:4px;'
+            'font-size:0;line-height:0;">&nbsp;</td></tr>'
+        )
+    anio = datetime.now().year
+    return f"""<!DOCTYPE html>
+<html lang="es" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="x-apple-disable-message-reformatting">
+<meta name="color-scheme" content="light only">
+<meta name="supported-color-schemes" content="light only">
+<title>{escape(asunto)}</title>
+<!--[if mso]><xml><o:OfficeDocumentSettings><o:PixelsPerInch>96</o:PixelsPerInch></o:OfficeDocumentSettings></xml><![endif]-->
+<link href="https://fonts.googleapis.com/css2?family=Roboto:ital,wght@0,700;0,800;1,400&family=Open+Sans:wght@400;600;700&display=swap" rel="stylesheet">
+<style>{_ESTILOS_MOVIL}</style>
+</head>
+<body style="margin:0;padding:0;background:{FONDO};">
+<div style="display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;color:{FONDO};">{escape(previa)}{_RELLENO_PREVIA}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="{FONDO}" style="background:{FONDO};">
+<tr><td align="center" class="fuera" style="padding:32px 12px;">
+
+<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" class="tarjeta" style="width:100%;max-width:600px;background:#FFFFFF;border:1px solid {BORDE_TARJETA};border-radius:12px;">
+
+  <!-- CABECERA -->
+  <tr><td class="px esq" bgcolor="{GRAFITO}" style="background:{GRAFITO};padding:22px 36px;border-radius:11px 11px 0 0;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+      <td align="left" valign="middle">
+        <a href="{STORE_URL}" style="text-decoration:none;"><img src="{LOGO_APROCLICK_BLANCO_URL}" alt="AproClick" width="138" height="34" style="display:block;width:138px;height:34px;"></a>
+      </td>
+      <td align="right" valign="middle" style="font-family:{FUENTE_TEXTO};font-size:11px;line-height:1;color:{PIE_TEXTO};white-space:nowrap;">
+        <span class="portal-txt">Un portal de&nbsp;&nbsp;</span><img src="{LOGO_APRO_VERDE_URL}" alt="APRO" width="78" height="20" style="display:inline-block;width:78px;height:20px;vertical-align:middle;">
+      </td>
+    </tr></table>
+  </td></tr>
+  {franja}
+
+  <!-- CONTENIDO -->
+  <tr><td class="px" style="padding:36px 36px 38px 36px;font-family:{FUENTE_TEXTO};font-size:15px;line-height:1.6;color:{TEXTO};">
+{contenido}
+  </td></tr>
+
+  <!-- PIE -->
+  <tr><td class="px esq" bgcolor="{GRAFITO}" style="background:{GRAFITO};padding:28px 36px 30px 36px;border-radius:0 0 11px 11px;font-family:{FUENTE_TEXTO};font-size:12px;line-height:1.6;color:{PIE_TEXTO};">
+    <img src="{LOGO_APROCLICK_BLANCO_URL}" alt="AproClick" width="97" height="24" style="display:block;width:97px;height:24px;margin:0 0 12px 0;">
+    <p style="margin:0 0 10px 0;color:#FFFFFF;font-weight:600;">La tienda online de APRO para empresas.</p>
+    <p style="margin:0 0 10px 0;">{escape(pie)}</p>
+    <p style="margin:0;"><a href="{STORE_URL}" style="color:{PIE_ENLACE};text-decoration:underline;">aproclick.cl</a> &nbsp;&middot;&nbsp; &copy; APRO Seguridad Industrial {anio}</p>
+  </td></tr>
+
+</table>
+
+</td></tr>
+</table>
+</body>
+</html>"""
+
+
+# ---------------------------------------------------------------------------
+# Componentes del contenido
+# ---------------------------------------------------------------------------
+# Convención: los componentes que reciben ``html`` no escapan (el llamador arma
+# el HTML con ``_b``/``escape``); los que reciben ``texto`` sí escapan.
+
+def _b(texto: str) -> str:
+    """Texto destacado en negrita."""
+    return f'<b style="font-weight:700;color:{TEXTO};">{escape(texto)}</b>'
+
+
+def _antetitulo(texto: str) -> str:
+    """Antetítulo morado con las tres barras de la marca."""
+    return (
+        f'<p style="margin:0 0 12px 0;font-family:{FUENTE_TITULO};font-size:12px;line-height:1.3;'
+        f'font-weight:700;letter-spacing:2px;text-transform:uppercase;color:{MORADO_OSCURO};">'
+        f'<span style="font-style:italic;font-weight:800;letter-spacing:-1px;color:{MORADO};">///</span>'
+        f"&nbsp;&nbsp;{escape(texto)}</p>"
+    )
+
+
+def _titulo(principal: str, acento: str, *, chico: bool = False) -> str:
+    """Título en mayúsculas con la segunda parte en cursiva morada.
+
+    Los avisos internos usan la versión ``chico`` (una línea, 25 px); los
+    correos al cliente, la grande (dos líneas, 32 px).
+    """
+    clase, tamano, corte = ("h1-chico", 25, " ") if chico else ("h1", 32, "<br>")
+    return (
+        f'<h1 class="{clase}" style="margin:0 0 18px 0;font-family:{FUENTE_TITULO};font-size:{tamano}px;'
+        f"line-height:1.08;font-weight:800;letter-spacing:-0.3px;text-transform:uppercase;color:{TEXTO};\">"
+        f"{escape(principal)}{corte}"
+        f'<span style="font-style:italic;font-weight:400;text-transform:none;color:{MORADO};">{escape(acento)}</span></h1>'
+    )
+
+
+def _p(html: str, *, margen: str = "0 0 10px 0", suave: bool = False) -> str:
+    estilo = f"margin:{margen};" + (f"color:{TEXTO_SUAVE};font-size:14px;" if suave else "")
+    return f'<p style="{estilo}">{html}</p>'
+
+
+def _saludo(nombre: str | None) -> str:
+    nombre = (nombre or "").strip()
+    return _p(f"Hola {escape(nombre)}:" if nombre else "Hola:", margen="0 0 14px 0")
+
+
+def _subtitulo(texto: str) -> str:
+    return (
+        f'<p style="margin:22px 0 12px 0;font-family:{FUENTE_TITULO};font-size:12px;line-height:1.3;'
+        f'font-weight:700;letter-spacing:1.6px;text-transform:uppercase;color:{TEXTO_SUAVE};">{escape(texto)}</p>'
+    )
+
+
+def _estado(texto: str, tono: str) -> str:
+    """Etiqueta redondeada de estado (Pagado, Rechazada…)."""
+    fondo, color = TONOS[tono]
+    return (
+        f'<span style="display:inline-block;padding:3px 11px;border-radius:999px;background:{fondo};'
+        f'color:{color};font-size:12px;line-height:1.5;font-weight:700;">{escape(texto)}</span>'
+    )
+
+
+def _codigo(texto: str) -> str:
+    """Etiqueta de Shopify u otro identificador técnico dentro de un párrafo."""
+    return (
+        f'<span style="font-family:{FUENTE_MONO};font-size:13px;background:{FONDO};padding:1px 6px;'
+        f'border-radius:4px;">{escape(texto)}</span>'
+    )
+
+
+def _id_tecnico(texto: str) -> str:
+    """UUID u otro ID largo dentro de la tabla de datos."""
+    return (
+        f'<span style="font-family:{FUENTE_MONO};font-size:12px;font-weight:400;color:{TEXTO_SUAVE};">'
+        f"{escape(texto)}</span>"
+    )
+
+
+def _mailto(email: str) -> str:
+    return (
+        f'<a href="mailto:{escape(email, quote=True)}" style="color:{MORADO_OSCURO};'
+        f'text-decoration:underline;">{escape(email)}</a>'
+    )
+
+
+def _datos(filas: list[tuple[str, str]]) -> str:
+    """Tabla de datos (etiqueta → valor). Los valores van como HTML ya escapado."""
+    celdas = ""
+    for i, (etiqueta, valor) in enumerate(filas):
+        borde = f"border-bottom:1px solid {MORADO_CLARO};" if i < len(filas) - 1 else ""
+        celdas += (
+            f'<tr><td class="dato-l" width="42%" valign="top" style="padding:12px 0 12px 0;{borde}'
+            f"font-family:{FUENTE_TITULO};font-size:11px;line-height:1.7;font-weight:700;letter-spacing:1.2px;"
+            f'text-transform:uppercase;color:{TEXTO_SUAVE};">{escape(etiqueta)}</td>'
+            f'<td class="dato-v" valign="top" style="padding:12px 0 12px 0;{borde}font-size:15px;'
+            f'line-height:1.45;font-weight:600;color:{TEXTO};">{valor}</td></tr>'
+        )
+    return (
+        f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="{FONDO_CAJA}" '
+        f'style="background:{FONDO_CAJA};border:1px solid {MORADO_CLARO};border-radius:10px;margin:6px 0 22px 0;">'
+        f'<tr><td style="padding:6px 20px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+        f'border="0">{celdas}</table></td></tr></table>'
+    )
+
+
+def _boton(texto: str, url: str, *, margen: str = "0", secundario: bool = False) -> str:
+    """Botón con flecha. El secundario (blanco con borde) va dentro de cajas moradas."""
+    fondo, borde, color = ("#FFFFFF", MORADO_CLARO, MORADO_OSCURO) if secundario else (MORADO, MORADO, "#FFFFFF")
+    return (
+        f'<table role="presentation" class="boton" cellpadding="0" cellspacing="0" border="0" style="margin:{margen};">'
+        f'<tr><td align="center" bgcolor="{fondo}" style="background:{fondo};border:1px solid {borde};'
+        f'border-radius:6px;mso-padding-alt:14px 28px;"><a href="{escape(url, quote=True)}" '
+        f'style="display:inline-block;padding:14px 28px;font-family:{FUENTE_TITULO};font-size:14px;line-height:1.2;'
+        f"font-weight:700;letter-spacing:0.6px;text-transform:uppercase;color:{color};text-decoration:none;"
+        f'border-radius:6px;">{escape(texto)}&nbsp;&nbsp;&rarr;</a></td></tr></table>'
+    )
+
+
+def _pasos(pasos: list[str]) -> str:
+    """Pasos numerados en círculos morados. Cada paso va como HTML."""
+    filas = ""
+    for n, paso in enumerate(pasos, start=1):
+        filas += (
+            '<tr><td width="40" valign="top" style="padding:0 0 12px 0;">'
+            '<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>'
+            f'<td width="28" height="28" align="center" valign="middle" bgcolor="{MORADO}" style="background:{MORADO};'
+            f"border-radius:14px;font-family:{FUENTE_TITULO};font-size:13px;line-height:28px;font-weight:700;"
+            f'color:#FFFFFF;">{n}</td></tr></table></td>'
+            f'<td valign="top" style="padding:3px 0 12px 0;font-size:15px;line-height:1.5;color:{TEXTO};">{paso}</td></tr>'
+        )
+    return (
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
+        f'style="margin:4px 0 10px 0;">{filas}</table>'
+    )
+
+
+def _caja(titulo: str, html: str, *, margen: str = "26px 0 0 0") -> str:
+    """Caja morada clara con título (motivo de rechazo, invitación a pedir crédito)."""
+    return (
+        f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="{FONDO}" '
+        f'style="background:{FONDO};border-radius:10px;margin:{margen};"><tr><td style="padding:20px 22px 22px 22px;">'
+        f'<p style="margin:0 0 6px 0;font-family:{FUENTE_TITULO};font-size:16px;line-height:1.3;font-weight:700;'
+        f'color:{TEXTO};">{escape(titulo)}</p>{html}</td></tr></table>'
+    )
+
+
+def _separador() -> str:
+    return (
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>'
+        f'<td height="1" style="height:1px;font-size:0;line-height:0;border-top:1px solid {BORDE_TARJETA};">&nbsp;</td>'
+        "</tr></table>"
+    )
+
+
 def _layout(
     preheader: str,
     content_html: str,
     cta: tuple[str, str] | None = None,
     portal_apro: bool = False,
 ) -> str:
-    """Envuelve el contenido en un layout HTML compatible con clientes de email.
+    """Armazón de la plantilla anterior: solo lo usa `scripts/campana_credito_apro.py`.
 
-    `preheader` es el texto que se muestra en la vista previa del inbox.
-    `cta` es una tupla opcional (texto_boton, url).
-    `portal_apro` agrega al pie «Un portal de:» con el logo de APRO.
+    Los correos de la plataforma usan ``_correo``. ``portal_apro`` se acepta por
+    compatibilidad: el armazón nuevo ya lleva «Un portal de APRO» en la cabecera.
     """
-    portal_html = ""
-    if portal_apro:
-        portal_html = f"""
-          <tr>
-            <td align="center" style="padding:0 32px 26px 32px;background:{BG_CARD};">
-              <p style="margin:0 0 6px 0;font-size:12px;color:{TEXT_MUTED};">
-                Un portal de:
-              </p>
-              <img src="{LOGO_APRO_URL}" alt="APRO" width="84" height="18"
-                   style="display:block;border:0;outline:none;text-decoration:none;
-                          width:84px;height:18px;margin:0 auto;" />
-            </td>
-          </tr>
-        """
-
-    cta_html = ""
+    contenido = content_html
     if cta:
-        cta_text, cta_url = cta
-        cta_html = f"""
-        <tr>
-          <td align="center" style="padding:24px 0 8px 0;">
-            <a href="{cta_url}"
-               style="display:inline-block;background:{BRAND_BUTTON};color:#FFFFFF;
-                      text-decoration:none;font-weight:600;font-size:15px;
-                      padding:14px 28px;border-radius:8px;
-                      font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;">
-              {cta_text}
-            </a>
-          </td>
-        </tr>
-        """
+        contenido += _boton(cta[0], cta[1], margen="24px 0 0 0")
+    return _correo(asunto="AproClick", previa=preheader, contenido=contenido)
 
-    return f"""<!DOCTYPE html>
-<html lang="es">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Apro Click</title>
-</head>
-<body style="margin:0;padding:0;background:{BG_PAGE};
-             font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;
-             color:{TEXT_BODY};">
-  <span style="display:none !important;visibility:hidden;opacity:0;color:transparent;
-               height:0;width:0;overflow:hidden;mso-hide:all;">
-    {preheader}
-  </span>
-  <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%"
-         style="background:{BG_PAGE};padding:32px 12px;">
-    <tr>
-      <td align="center">
-        <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%"
-               style="max-width:560px;background:{BG_CARD};border:1px solid {BORDER};
-                      border-radius:14px;overflow:hidden;">
-          <tr>
-            <td align="center" style="padding:28px 24px 8px 24px;background:{BG_CARD};">
-              <img src="{LOGO_URL}" alt="Apro Click" height="36"
-                   style="display:block;border:0;outline:none;text-decoration:none;
-                          height:36px;width:auto;" />
-            </td>
-          </tr>
-          <tr>
-            <td style="padding:8px 32px 24px 32px;font-size:15px;line-height:1.6;color:{TEXT_BODY};">
-              {content_html}
-            </td>
-          </tr>
-          {cta_html}
-          <tr>
-            <td style="padding:24px 32px 28px 32px;border-top:1px solid {BORDER};
-                       font-size:12px;color:{TEXT_MUTED};line-height:1.5;text-align:center;">
-              Recibiste este correo porque tu cuenta o solicitud está vinculada a
-              <a href="https://www.aproclick.cl"
-                 style="color:{BRAND_PRIMARY};text-decoration:none;">Apro Click</a>.<br />
-              © Apro Click — Distribución B2B
-            </td>
-          </tr>
-          {portal_html}
-        </table>
-      </td>
-    </tr>
-  </table>
-</body>
-</html>"""
+
+# ---------------------------------------------------------------------------
+# Correos de Cognito (trigger CustomMessage del stack `users`)
+# ---------------------------------------------------------------------------
+#: URL del conector MCP remoto (servicio `mcp`, dominio `aproclick-api.mediahuella.com`).
+MCP_CONNECTOR_URL = "https://aproclick-api.mediahuella.com/mcp"
+
+#: Marcadores que Cognito reemplaza; tienen que quedar literales en el HTML.
+COGNITO_USERNAME = "{username}"
+COGNITO_CODE = "{####}"
+
+
+def cognito_invitacion(nombre: str | None, rol: str | None) -> tuple[str, str]:
+    """Invitación con clave temporal (`CustomMessage_AdminCreateUser`).
+
+    Devuelve ``(asunto, html)``. El HTML lleva ``{username}`` y ``{####}`` literales,
+    que Cognito reemplaza por el correo y la clave temporal.
+    """
+    datos = _datos([
+        ("Usuario", COGNITO_USERNAME),
+        ("Clave temporal", f'<span style="font-family:{FUENTE_MONO};">{COGNITO_CODE}</span>'),
+    ])
+    vigencia = _p(
+        "La clave temporal vence en 7 días. Al ingresar por primera vez te pediremos crear una clave propia.",
+        margen="0",
+        suave=True,
+    )
+    if (rol or "").upper() == "MCP":
+        asunto = "Tu acceso al Conector IA de AproClick"
+        url_mcp = (
+            f'<span style="font-family:{FUENTE_MONO};font-size:13px;color:{MORADO_OSCURO};'
+            f'word-break:break-all;">{MCP_CONNECTOR_URL}</span>'
+        )
+        contenido = (
+            _antetitulo("Conector IA")
+            + _titulo("Tu acceso", "al Conector IA")
+            + _saludo(nombre)
+            + _p(
+                f"Te dimos acceso al {_b('Conector IA de AproClick')}: podrás consultar empresas, "
+                "cotizaciones, pedidos y productos desde Claude, Cursor u otro asistente compatible "
+                "con MCP, en modo solo lectura."
+            )
+            + datos
+            + _subtitulo("Cómo conectarte")
+            + _pasos([
+                f"En tu asistente, agrega un conector MCP personalizado con esta URL:<br>{url_mcp}",
+                "Se abrirá la página de AproClick: ingresa tu usuario y la clave temporal.",
+                "Crea tu clave propia y listo.",
+            ])
+            + vigencia
+        )
+        return asunto, _correo(
+            asunto=asunto,
+            previa="Tu usuario y clave temporal para el Conector IA de AproClick.",
+            contenido=contenido,
+            pie=PIE_ACCESO,
+        )
+    asunto = "Tu acceso al panel de AproClick"
+    contenido = (
+        _antetitulo("Panel de administración")
+        + _titulo("Tu acceso", "al panel")
+        + _saludo(nombre)
+        + _p(
+            f"Te creamos una cuenta en el {_b('panel de administración de AproClick')}. "
+            "Estos son tus datos para ingresar:"
+        )
+        + datos
+        + _boton("Ingresar al panel", f"{ADMIN_PANEL_URL}/login", margen="0 0 24px 0")
+        + vigencia
+    )
+    return asunto, _correo(
+        asunto=asunto,
+        previa="Tu usuario y clave temporal para el panel de AproClick.",
+        contenido=contenido,
+        pie=PIE_ACCESO,
+    )
+
+
+def cognito_restablecer_clave(email: str | None, origen: str | None) -> tuple[str, str]:
+    """Código para restablecer la clave (`CustomMessage_ForgotPassword`).
+
+    Devuelve ``(asunto, html)`` con ``{####}`` literal. Con ``origen == "mcp"`` el
+    texto remite a la página del conector y no lleva botón al panel.
+    """
+    asunto = "Código para restablecer tu clave de AproClick"
+    codigo = (
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
+        'style="margin:6px 0 22px 0;"><tr><td align="center">'
+        f'<span style="display:inline-block;padding:14px 26px;border:1px dashed {MORADO};border-radius:10px;'
+        f"background:{FONDO_CAJA};font-family:{FUENTE_MONO};font-size:26px;font-weight:700;letter-spacing:6px;"
+        f'color:{TEXTO};">{COGNITO_CODE}</span></td></tr></table>'
+    )
+    aviso = _p(
+        "El código vence en 1 hora. Si no pediste restablecer tu clave, ignora este correo: "
+        "tu clave actual sigue funcionando.",
+        margen="0",
+        suave=True,
+    )
+    encabezado = _antetitulo("Seguridad de la cuenta") + _titulo("Restablece", "tu clave") + _saludo(None)
+    if (origen or "").lower() == "mcp":
+        contenido = (
+            encabezado
+            + _p(
+                "Recibimos una solicitud para restablecer la clave de tu cuenta de AproClick. "
+                f"Ingresa este código en la página del {_b('Conector IA')} que tienes abierta:"
+            )
+            + codigo
+            + aviso
+        )
+    else:
+        destino = f"{ADMIN_PANEL_URL}/forgot-password/confirm"
+        if email:
+            from urllib.parse import quote
+
+            destino += f"?email={quote(email)}"
+        contenido = (
+            encabezado
+            + _p(
+                "Recibimos una solicitud para restablecer la clave de tu cuenta del panel de "
+                "AproClick. Usa este código:"
+            )
+            + codigo
+            + _boton("Restablecer mi clave", destino, margen="0 0 24px 0")
+            + aviso
+        )
+    return asunto, _correo(
+        asunto=asunto,
+        previa="Tu código para restablecer la clave.",
+        contenido=contenido,
+        pie=PIE_ACCESO,
+    )
 
 
 def _enviar(to: list[str], subject: str, html: str) -> None:
@@ -137,7 +513,7 @@ def _enviar(to: list[str], subject: str, html: str) -> None:
         return
     try:
         _ses().send_email(
-            Source=f"Apro Click <{from_email}>" if "<" not in from_email else from_email,
+            Source=f"AproClick <{from_email}>" if "<" not in from_email else from_email,
             Destination={"ToAddresses": to},
             Message={
                 "Subject": {"Data": subject, "Charset": "UTF-8"},
@@ -149,6 +525,9 @@ def _enviar(to: list[str], subject: str, html: str) -> None:
         logger.error("Error enviando email SES", extra={"error": str(e), "to": to})
 
 
+# ---------------------------------------------------------------------------
+# Alta de empresa
+# ---------------------------------------------------------------------------
 def notify_new_request(
     admin_emails: list[str],
     company_name: str,
@@ -160,41 +539,31 @@ def notify_new_request(
     """Notifica a los admins activos que llegó una nueva solicitud de empresa."""
     if not admin_emails:
         return
-    subject = f"Nueva solicitud de empresa: {company_name}"
-    preheader = f"{company_name} ({rut}) solicitó acceso B2B en Apro Click."
-    content = f"""
-      <h1 style="margin:0 0 12px 0;font-size:20px;color:{BRAND_DARK};">
-        Nueva solicitud de empresa
-      </h1>
-      <p style="margin:0 0 20px 0;color:{TEXT_MUTED};">
-        Una empresa solicitó acceso al portal B2B y está esperando revisión.
-      </p>
-      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%"
-             style="background:{BG_PAGE};border-radius:10px;padding:16px;">
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Empresa</td>
-            <td style="padding:6px 4px;font-weight:600;">{company_name}</td></tr>
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">RUT</td>
-            <td style="padding:6px 4px;font-weight:600;">{rut}</td></tr>
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Contacto</td>
-            <td style="padding:6px 4px;">{contact_name}</td></tr>
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Email</td>
-            <td style="padding:6px 4px;">
-              <a href="mailto:{contact_email}" style="color:{BRAND_PRIMARY};text-decoration:none;">
-                {contact_email}
-              </a>
-            </td></tr>
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">ID solicitud</td>
-            <td style="padding:6px 4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;">
-              {request_id}
-            </td></tr>
-      </table>
-    """
-    html = _layout(
-        preheader=preheader,
-        content_html=content,
-        cta=("Revisar en el panel", f"{ADMIN_PANEL_URL}/solicitudes-empresa"),
+    asunto = f"Nueva empresa por revisar: {company_name}"
+    contenido = (
+        _antetitulo("Aviso interno · Empresas")
+        + _titulo("Nueva solicitud", "de empresa", chico=True)
+        + _p(
+            f"{_b(company_name)} pidió acceso a AproClick y espera revisión. Hasta que la apruebes "
+            "no ve su precio empresa ni puede comprar."
+        )
+        + _datos([
+            ("Empresa", escape(company_name)),
+            ("RUT", escape(rut)),
+            ("Contacto", escape(contact_name)),
+            ("Correo", _mailto(contact_email)),
+            ("ID solicitud", _id_tecnico(request_id)),
+        ])
+        + _boton("Revisar solicitud", f"{ADMIN_PANEL_URL}/solicitudes-empresa")
     )
-    _enviar(admin_emails, subject, html)
+    html = _correo(
+        asunto=asunto,
+        previa=f"{company_name} ({rut}) pidió acceso a AproClick.",
+        contenido=contenido,
+        pie=PIE_ADMINS,
+        aviso=("info", "Solicitud esperando revisión"),
+    )
+    _enviar(admin_emails, asunto, html)
 
 
 def notify_approval(
@@ -207,59 +576,52 @@ def notify_approval(
     """Notifica al solicitante que su empresa fue aprobada.
 
     Con ``seller_name`` presenta al vendedor asignado; con ``credit_url`` (la
-    empresa quedó al contado) agrega el link de APRO para solicitar crédito.
+    empresa quedó al contado) agrega el bloque para solicitar Crédito Apro.
     """
-    subject = "Tu solicitud de empresa fue aprobada — Apro Click"
-    preheader = f"La solicitud de {company_name} fue aprobada. Ya puedes acceder."
-    content = f"""
-      <h1 style="margin:0 0 12px 0;font-size:20px;color:{BRAND_DARK};">
-        ¡Bienvenido/a a Apro Click!
-      </h1>
-      <p style="margin:0 0 14px 0;">Hola {contact_name},</p>
-      <p style="margin:0 0 14px 0;">
-        Tu cuenta en Apro Click está <b>habilitada</b>. Ya puedes ingresar a la tienda
-        y acceder a los precios y condiciones B2B disponibles para
-        <b style="color:{BRAND_DARK};">{company_name}</b>.
-      </p>
-    """
-    vendedor = (seller_name or "").strip()
-    if vendedor:
-        content += f"""
-      <p style="margin:0 0 14px 0;">
-        Tu vendedor asignado es <b style="color:{BRAND_DARK};">{escape(vendedor)}</b>,
-        quien te acompañará en tus compras y podrá resolver tus dudas.
-      </p>
-    """
-    if credit_url and credit_url.startswith("https://"):
-        content += f"""
-      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%"
-             style="background:{BG_PAGE};border-left:3px solid {BRAND_BUTTON};
-                    border-radius:6px;margin:12px 0;">
-        <tr>
-          <td style="padding:14px 16px;">
-            <p style="margin:0 0 6px 0;font-weight:600;color:{BRAND_DARK};">
-              ¿Quieres comprar con crédito?
-            </p>
-            <p style="margin:0 0 12px 0;">
-              Tu empresa parte con pago al contado. Si quieres pagar con crédito,
-              completa la solicitud con APRO y te avisaremos cuando quede aprobada.
-            </p>
-            <a href="{escape(credit_url, quote=True)}"
-               style="display:inline-block;background:{BRAND_BUTTON};color:#FFFFFF;
-                      text-decoration:none;font-weight:600;font-size:14px;
-                      padding:10px 20px;border-radius:8px;">
-              Solicitar crédito
-            </a>
-          </td>
-        </tr>
-      </table>
-    """
-    html = _layout(
-        preheader=preheader,
-        content_html=content,
-        cta=("Ir a la tienda", "https://www.aproclick.cl"),
+    asunto = "Tu cuenta empresa en AproClick ya está activa"
+    contenido = (
+        _antetitulo("Cuenta empresa activa")
+        + _titulo("Ya puedes comprar", "con tu precio empresa")
+        + _saludo(contact_name)
+        + _p(
+            f"Validamos los datos de {_b(company_name)} y tu cuenta en AproClick quedó activa. "
+            "Desde ahora ves tu precio empresa en cada producto y compras cuando lo necesites, "
+            "siempre con factura.",
+            margen="0 0 6px 0",
+        )
+        + _subtitulo("Cómo partir")
+        + _pasos([
+            "Inicia sesión con tu cuenta de empresa.",
+            "Agrega productos al carro: elige talla y cantidad.",
+            "Compra de inmediato o pide una cotización.",
+        ])
+        + _boton("Ir a AproClick", STORE_URL, margen="8px 0 26px 0")
     )
-    _enviar([contact_email], subject, html)
+    vendedor = (seller_name or "").strip()
+    con_credito = bool(credit_url and credit_url.startswith("https://"))
+    if vendedor or con_credito:
+        contenido += _separador()
+    if vendedor:
+        contenido += _p(
+            f"{_b(f'Tu vendedor es {vendedor}.')} Sigue disponible para asesorarte y para compras especiales.",
+            margen="22px 0 0 0",
+        )
+    if con_credito:
+        contenido += _caja(
+            "¿Quieres pagar con crédito?",
+            _p(
+                "Tu empresa parte con pago al contado. Completa la solicitud de Crédito Apro y te "
+                "avisamos por correo cuando quede aprobada.",
+                margen="0 0 16px 0",
+            )
+            + _boton("Solicitar crédito", credit_url, secundario=True),
+        )
+    html = _correo(
+        asunto=asunto,
+        previa=f"{company_name} ya puede comprar con su precio empresa.",
+        contenido=contenido,
+    )
+    _enviar([contact_email], asunto, html)
 
 
 def notify_rejection(
@@ -269,38 +631,34 @@ def notify_rejection(
     reason: str | None,
 ) -> None:
     """Notifica al solicitante que su solicitud fue rechazada."""
-    subject = "Actualización sobre tu solicitud de empresa — Apro Click"
-    preheader = f"Revisamos la solicitud de {company_name}."
-    reason_block = ""
-    if reason:
-        reason_block = f"""
-        <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%"
-               style="background:{BG_PAGE};border-left:3px solid {BRAND_PRIMARY};
-                      border-radius:6px;padding:12px 16px;margin:12px 0;">
-          <tr><td style="color:{TEXT_MUTED};font-size:13px;padding-bottom:4px;">Motivo</td></tr>
-          <tr><td style="color:{TEXT_BODY};">{reason}</td></tr>
-        </table>
-        """
-    content = f"""
-      <h1 style="margin:0 0 12px 0;font-size:20px;color:{BRAND_DARK};">
-        Solicitud de empresa revisada
-      </h1>
-      <p style="margin:0 0 14px 0;">Hola {contact_name},</p>
-      <p style="margin:0 0 14px 0;">
-        Hemos revisado la solicitud de
-        <b style="color:{BRAND_DARK};">{company_name}</b> y lamentablemente
-        no ha podido ser aprobada en este momento.
-      </p>
-      {reason_block}
-      <p style="margin:18px 0 0 0;color:{TEXT_MUTED};font-size:13px;">
-        Si tienes preguntas o deseas entregar más información,
-        no dudes en contactarnos respondiendo este correo.
-      </p>
-    """
-    html = _layout(preheader=preheader, content_html=content)
-    _enviar([contact_email], subject, html)
+    asunto = "Actualización sobre tu solicitud en AproClick"
+    contenido = (
+        _antetitulo("Solicitud de empresa")
+        + _titulo("Revisamos", "tu solicitud")
+        + _saludo(contact_name)
+        + _p(
+            f"Revisamos la solicitud de {_b(company_name)} y por ahora no pudimos aprobarla.",
+            margen="0 0 4px 0",
+        )
+    )
+    if reason and reason.strip():
+        contenido += _caja("Motivo", _p(escape(reason.strip()), margen="0"), margen="14px 0 4px 0")
+    contenido += _p(
+        f"Si quieres enviarnos más antecedentes o tienes dudas, {_b('responde este correo')}. "
+        "Tu vendedor de APRO también puede ayudarte con el registro.",
+        margen="18px 0 0 0",
+    )
+    html = _correo(
+        asunto=asunto,
+        previa=f"Revisamos la solicitud de {company_name}.",
+        contenido=contenido,
+    )
+    _enviar([contact_email], asunto, html)
 
 
+# ---------------------------------------------------------------------------
+# Cotizaciones y pagos
+# ---------------------------------------------------------------------------
 def notify_confirmacion_solicitud(
     contact_email: str,
     contact_name: str | None,
@@ -311,47 +669,49 @@ def notify_confirmacion_solicitud(
     """Notifica al cliente que su solicitud de cotización fue recibida."""
     if not contact_email:
         return
-    subject = f"Recibimos tu solicitud de cotización — Apro Click"
-    preheader = f"Tu solicitud de cotización para {company_name} fue recibida correctamente."
+    asunto = "Recibimos tu solicitud de cotización"
+    encabezado = (
+        f"padding:12px 0 8px 0;border-bottom:1px solid {MORADO_CLARO};font-family:{FUENTE_TITULO};"
+        f"font-size:11px;line-height:1.7;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;"
+        f"color:{TEXTO_SUAVE};"
+    )
+    celda = f"border-bottom:1px solid {MORADO_CLARO};font-size:14px;line-height:1.45;color:{TEXTO};"
     filas = ""
     for ln in (lines or [])[:20]:
-        titulo = ln.get("title") or ln.get("sku") or "-"
-        qty = ln.get("quantity") or 1
-        filas += f"""
-        <tr>
-          <td style="padding:6px 8px;border-bottom:1px solid {BORDER};font-size:13px;">{titulo}</td>
-          <td style="padding:6px 8px;border-bottom:1px solid {BORDER};font-size:13px;text-align:center;">{qty}</td>
-        </tr>
-        """
-    content = f"""
-      <h1 style="margin:0 0 12px 0;font-size:20px;color:{BRAND_DARK};">
-        Recibimos tu solicitud
-      </h1>
-      <p style="margin:0 0 14px 0;">Hola {contact_name or ''},</p>
-      <p style="margin:0 0 14px 0;">
-        Recibimos tu solicitud de cotización para <b style="color:{BRAND_DARK};">{company_name}</b>.
-        Nuestro equipo la revisará y te enviaremos la cotización formal con los precios a la brevedad.
-      </p>
-      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%"
-             style="background:{BG_PAGE};border-radius:10px;margin:16px 0;">
-        <tr>
-          <th style="padding:8px 8px;text-align:left;color:{TEXT_MUTED};font-size:12px;font-weight:600;
-                     border-bottom:1px solid {BORDER};">PRODUCTO</th>
-          <th style="padding:8px 8px;text-align:center;color:{TEXT_MUTED};font-size:12px;font-weight:600;
-                     border-bottom:1px solid {BORDER};">CANT.</th>
-        </tr>
-        {filas}
-      </table>
-      <p style="margin:18px 0 0 0;color:{TEXT_MUTED};font-size:13px;">
-        Si tienes alguna consulta, responde este correo y con gusto te ayudamos.
-      </p>
-    """
-    html = _layout(
-        preheader=preheader,
-        content_html=content,
-        cta=("Ver mis cotizaciones", "https://www.aproclick.cl"),
+        titulo = str(ln.get("title") or ln.get("sku") or "-")
+        cantidad = ln.get("quantity") or 1
+        filas += (
+            f'<tr><td valign="top" style="padding:10px 12px 10px 0;{celda}">{escape(titulo)}</td>'
+            f'<td align="right" valign="top" width="70" style="padding:10px 0 10px 0;{celda}font-weight:700;">'
+            f"{escape(str(cantidad))}</td></tr>"
+        )
+    productos = (
+        f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="{FONDO_CAJA}" '
+        f'style="background:{FONDO_CAJA};border:1px solid {MORADO_CLARO};border-radius:10px;margin:6px 0 22px 0;">'
+        '<tr><td style="padding:6px 20px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">'
+        f'<tr><td style="{encabezado}">Producto</td><td align="right" width="70" style="{encabezado}">Cant.</td></tr>'
+        f"{filas}"
+        '<tr><td colspan="2" height="6" style="height:6px;font-size:0;line-height:0;">&nbsp;</td></tr>'
+        "</table></td></tr></table>"
     )
-    _enviar([contact_email], subject, html)
+    contenido = (
+        _antetitulo("Cotización en preparación")
+        + _titulo("Recibimos", "tu solicitud")
+        + _saludo(contact_name)
+        + _p(
+            f"Recibimos la solicitud de cotización de {_b(company_name)}. Nuestro equipo la está "
+            "revisando y te enviaremos por correo la cotización con tus precios."
+        )
+        + productos
+        + _boton("Ver mis cotizaciones", STORE_ACCOUNT_URL, margen="0 0 24px 0")
+        + _p(f"Si tienes dudas, {_b('responde este correo')} y te ayudamos.", margen="0", suave=True)
+    )
+    html = _correo(
+        asunto=asunto,
+        previa=f"Estamos preparando la cotización de {company_name}.",
+        contenido=contenido,
+    )
+    _enviar([contact_email], asunto, html)
 
 
 def notify_nueva_cotizacion(
@@ -365,42 +725,35 @@ def notify_nueva_cotizacion(
     """Notifica a SALES/admins que llegó una nueva solicitud de cotización."""
     if not admin_emails:
         return
-    subject = f"Nueva solicitud de cotización: {company_name}"
-    preheader = f"{company_name} solicitó una cotización ({line_count} productos)."
-    contacto = ""
+    asunto = f"Cotización solicitada: {company_name} ({line_count} productos)"
+    filas = [("Empresa", escape(company_name)), ("Productos", escape(str(line_count)))]
     if contact_name or contact_email:
-        contacto = f"""
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Contacto</td>
-            <td style="padding:6px 4px;">{contact_name or '-'}</td></tr>
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Email</td>
-            <td style="padding:6px 4px;">{contact_email or '-'}</td></tr>
-        """
-    content = f"""
-      <h1 style="margin:0 0 12px 0;font-size:20px;color:{BRAND_DARK};">
-        Nueva solicitud de cotización
-      </h1>
-      <p style="margin:0 0 20px 0;color:{TEXT_MUTED};">
-        Una empresa solicitó una cotización y está esperando revisión de precios.
-      </p>
-      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%"
-             style="background:{BG_PAGE};border-radius:10px;padding:16px;">
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Empresa</td>
-            <td style="padding:6px 4px;font-weight:600;">{company_name}</td></tr>
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Productos</td>
-            <td style="padding:6px 4px;font-weight:600;">{line_count}</td></tr>
-        {contacto}
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">ID</td>
-            <td style="padding:6px 4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;">
-              {quote_id}
-            </td></tr>
-      </table>
-    """
-    html = _layout(
-        preheader=preheader,
-        content_html=content,
-        cta=("Revisar en el panel", f"{ADMIN_PANEL_URL}/quotes"),
+        filas.append(("Contacto", escape(contact_name or "—")))
+        filas.append(("Correo", _mailto(contact_email) if contact_email else "—"))
+    filas.append(("ID cotización", _id_tecnico(quote_id)))
+    contenido = (
+        _antetitulo("Aviso interno · Cotizaciones")
+        + _titulo("Cotización", "solicitada", chico=True)
+        + _p(
+            f"{_b(company_name)} pidió una cotización desde el carro. Si no se emite "
+            "automáticamente, queda en el panel para trabajarla a mano."
+        )
+        + _datos(filas)
+        + _boton("Revisar cotización", f"{ADMIN_PANEL_URL}/quotes/{quote_id}")
     )
-    _enviar(admin_emails, subject, html)
+    previa = (
+        f"{contact_name} pidió cotizar desde el carro."
+        if contact_name
+        else f"{company_name} pidió cotizar desde el carro."
+    )
+    html = _correo(
+        asunto=asunto,
+        previa=previa,
+        contenido=contenido,
+        pie=PIE_EQUIPO,
+        aviso=("info", "Nueva cotización en el panel"),
+    )
+    _enviar(admin_emails, asunto, html)
 
 
 def notify_cotizacion_lista(
@@ -414,39 +767,37 @@ def notify_cotizacion_lista(
     """Notifica al cliente que su cotización está lista, con link de descarga del PDF."""
     if not contact_email:
         return
-    subject = f"Tu cotización {folio} está lista — Apro Click"
-    preheader = f"Cotización {folio} para {company_name} disponible para descargar."
-    total_block = ""
+    asunto = f"Tu cotización {folio} está lista para descargar"
+    filas = [("Folio", escape(folio)), ("Empresa", escape(company_name))]
     if total:
-        total_block = f"""
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Total</td>
-            <td style="padding:6px 4px;font-weight:600;">{total}</td></tr>
-        """
-    content = f"""
-      <h1 style="margin:0 0 12px 0;font-size:20px;color:{BRAND_DARK};">
-        Tu cotización está lista
-      </h1>
-      <p style="margin:0 0 14px 0;">Hola {contact_name or ''},</p>
-      <p style="margin:0 0 14px 0;">
-        Preparamos la cotización <b style="color:{BRAND_DARK};">{folio}</b> para
-        <b>{company_name}</b>. Puedes descargarla en PDF con el botón de abajo.
-      </p>
-      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%"
-             style="background:{BG_PAGE};border-radius:10px;padding:16px;">
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Folio</td>
-            <td style="padding:6px 4px;font-weight:600;">{folio}</td></tr>
-        {total_block}
-      </table>
-      <p style="margin:18px 0 0 0;color:{TEXT_MUTED};font-size:13px;">
-        Esta cotización tiene una validez limitada. Haz referencia al folio en tu orden de compra.
-      </p>
-    """
-    html = _layout(
-        preheader=preheader,
-        content_html=content,
-        cta=("Descargar cotización (PDF)", pdf_url),
+        filas.append(("Total", escape(total)))
+    contenido = (
+        _antetitulo(f"Cotización {folio}")
+        + _titulo("Tu cotización", "está lista")
+        + _saludo(contact_name)
+        + _p(
+            f"Preparamos la cotización {_b(folio)} para {_b(company_name)}. "
+            "Descárgala en PDF con el botón de abajo."
+        )
+        + _datos(filas)
+        + _boton("Descargar cotización (PDF)", pdf_url, margen="0 0 24px 0")
+        + _p(
+            f"{_b(f'Cita el folio {folio} en tu orden de compra.')} La cotización tiene validez limitada.",
+            margen="0 0 8px 0",
+            suave=True,
+        )
+        + _p(
+            "El enlace de descarga es personal de esta cotización: no lo reenvíes fuera de tu empresa.",
+            margen="0",
+            suave=True,
+        )
     )
-    _enviar([contact_email], subject, html)
+    html = _correo(
+        asunto=asunto,
+        previa=f"Descarga el PDF de la cotización de {company_name}.",
+        contenido=contenido,
+    )
+    _enviar([contact_email], asunto, html)
 
 
 def notify_cotizacion_apro_ia_estado(
@@ -461,37 +812,34 @@ def notify_cotizacion_apro_ia_estado(
     if not admin_emails:
         return
     aprobada = event == "quotation.approved"
-    subject = (
-        f"Cotización {folio} autorizada por APRO IA"
-        if aprobada
-        else f"Cotización {folio} rechazada por APRO IA"
+    resultado = "autorizada" if aprobada else "rechazada"
+    asunto = f"Cotización {folio} {resultado} en APRO IA: {company_name}"
+    contenido = (
+        _antetitulo("Aviso interno · Cotizaciones")
+        + _titulo("Cotización", resultado, chico=True)
+        + _p(
+            f"El Gerente Comercial {_b('autorizó' if aprobada else 'rechazó')} la cotización de "
+            f"{_b(company_name)} en el DMS de APRO IA."
+        )
+        + _datos([
+            ("Empresa", escape(company_name)),
+            ("Folio", escape(folio)),
+            ("Estado APRO IA", _estado(status or resultado.capitalize(), "ok" if aprobada else "error")),
+        ])
+        + _boton("Revisar en el panel", f"{ADMIN_PANEL_URL}/quotes/{quote_id}")
     )
-    preheader = f"{company_name} — {folio}: {status}"
-    accent = "#1a7f37" if aprobada else "#b42318"
-    content = f"""
-      <h1 style="margin:0 0 12px 0;font-size:20px;color:{BRAND_DARK};">
-        {'Cotización autorizada' if aprobada else 'Cotización rechazada'} en APRO IA
-      </h1>
-      <p style="margin:0 0 20px 0;color:{TEXT_MUTED};">
-        El Gerente Comercial {'autorizó' if aprobada else 'rechazó'} esta cotización en el
-        DMS de APRO IA.
-      </p>
-      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%"
-             style="background:{BG_PAGE};border-radius:10px;padding:16px;">
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Empresa</td>
-            <td style="padding:6px 4px;font-weight:600;">{company_name}</td></tr>
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Folio</td>
-            <td style="padding:6px 4px;font-weight:600;">{folio}</td></tr>
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Estado APRO IA</td>
-            <td style="padding:6px 4px;font-weight:600;color:{accent};">{status}</td></tr>
-      </table>
-    """
-    html = _layout(
-        preheader=preheader,
-        content_html=content,
-        cta=("Revisar en el panel", f"{ADMIN_PANEL_URL}/quotes/{quote_id}"),
+    html = _correo(
+        asunto=asunto,
+        previa=f"El Gerente Comercial la {'autorizó' if aprobada else 'rechazó'} en el DMS de APRO IA.",
+        contenido=contenido,
+        pie=PIE_EQUIPO,
+        aviso=(
+            ("ok", "Autorizada por el Gerente Comercial")
+            if aprobada
+            else ("error", "Rechazada por el Gerente Comercial")
+        ),
     )
-    _enviar(admin_emails, subject, html)
+    _enviar(admin_emails, asunto, html)
 
 
 def notify_transferencia_estado(
@@ -513,54 +861,69 @@ def notify_transferencia_estado(
         return
     aprobada = estado == "APROBADA"
     credito = payment_method == "credito"
-    medio = "Crédito" if credito else "Transferencia"
-    medio_min = "crédito" if credito else "transferencia"
-    subject = (
-        f"{medio} recibido — pedido de {folio} marcado como pagado"
-        if aprobada
-        else f"{medio} {status.lower()} — pedido de {folio} pendiente de pago"
+    folio_pago = (transfer_folio or "").strip()
+    if credito:
+        etiqueta_folio = "Folio crédito"
+        if aprobada:
+            asunto = f"Pago con crédito aprobado: {folio} quedó pagado"
+            previa = f"{company_name} · APRO IA aprobó el pago con crédito {folio_pago}".rstrip() + "."
+            titulo = ("Pago con crédito", "aprobado")
+            aviso = ("ok", "Pago con crédito aprobado por APRO IA")
+            detalle = (
+                f"APRO IA aprobó el pago con crédito de {_b(company_name)}. El pedido quedó marcado "
+                f"como {_b('pagado')} en Shopify, etiquetado como crédito."
+            )
+        else:
+            asunto = f"Pago con crédito no aprobado: {folio} sigue pendiente de pago"
+            previa = f"{company_name} · Hay que hacer seguimiento al pedido."
+            titulo = ("Pago con crédito", "no aprobado")
+            aviso = ("error", "Pago no aprobado: requiere seguimiento")
+            detalle = (
+                f"APRO IA no aprobó el pago con crédito de {_b(company_name)}. El pedido en Shopify "
+                f"{_b('no se anuló')}: sigue abierto y pendiente de pago, con la etiqueta "
+                f"{_codigo('credito-rechazado')}."
+            )
+    else:
+        etiqueta_folio = "Folio transferencia"
+        if aprobada:
+            asunto = f"Transferencia recibida: {folio} quedó pagado"
+            previa = f"{company_name} · APRO IA confirmó la transferencia {folio_pago}".rstrip() + "."
+            titulo = ("Transferencia", "recibida")
+            aviso = ("ok", "Pago confirmado por APRO IA")
+            detalle = (
+                f"APRO IA confirmó la transferencia de {_b(company_name)}. El pedido quedó marcado "
+                f"como {_b('pagado')} en Shopify, con la etiqueta {_codigo('transferencia')}."
+            )
+        else:
+            asunto = f"Transferencia no aprobada: {folio} sigue pendiente de pago"
+            previa = f"{company_name} · Hay que hacer seguimiento al pedido."
+            titulo = ("Transferencia", "no aprobada")
+            aviso = ("error", "Pago no aprobado: requiere seguimiento")
+            detalle = (
+                f"APRO IA no aprobó la transferencia de {_b(company_name)}. El pedido en Shopify "
+                f"{_b('no se anuló')}: sigue abierto y pendiente de pago, con la etiqueta "
+                f"{_codigo('transferencia-rechazada')}."
+            )
+    contenido = (
+        _antetitulo("Aviso interno · Pagos")
+        + _titulo(*titulo, chico=True)
+        + _p(detalle)
+        + _datos([
+            ("Empresa", escape(company_name)),
+            ("Cotización", escape(folio)),
+            (etiqueta_folio, escape(folio_pago or "—")),
+            ("Estado APRO IA", _estado(status, "ok" if aprobada else "error")),
+        ])
     )
-    preheader = f"{company_name} — {folio}: {medio_min} {status}"
-    accent = "#1a7f37" if aprobada else "#b42318"
-    participio = "aprobado" if credito else "aprobada"
-    titulo = f"{medio} {participio}" if aprobada else f"{medio} no {participio}"
-    tag_rechazo = "credito-rechazado" if credito else "transferencia-rechazada"
-    detalle = (
-        "El pedido en Shopify quedó marcado como <strong>pagado</strong> y "
-        f"etiquetado como <em>{medio_min}</em>."
-        if aprobada
-        else "El pedido en Shopify <strong>no se anuló</strong>: sigue abierto y "
-        f"<strong>pendiente de pago</strong>, etiquetado como <em>{tag_rechazo}</em>. "
-        "La cotización quedó en <strong>Pago rechazado</strong> en el panel — hay "
-        "que hacerle seguimiento o anularla a mano si el cliente no vuelve a pagar."
-    )
-    content = f"""
-      <h1 style="margin:0 0 12px 0;font-size:20px;color:{BRAND_DARK};">
-        {titulo}
-      </h1>
-      <p style="margin:0 0 20px 0;color:{TEXT_MUTED};">{detalle}</p>
-      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%"
-             style="background:{BG_PAGE};border-radius:10px;padding:16px;">
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Empresa</td>
-            <td style="padding:6px 4px;font-weight:600;">{company_name}</td></tr>
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Cotización</td>
-            <td style="padding:6px 4px;font-weight:600;">{folio}</td></tr>
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Folio {medio_min}</td>
-            <td style="padding:6px 4px;font-weight:600;">{transfer_folio or '—'}</td></tr>
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Estado APRO IA</td>
-            <td style="padding:6px 4px;font-weight:600;color:{accent};">{status}</td></tr>
-      </table>
-    """
-    html = _layout(
-        preheader=preheader,
-        content_html=content,
-        cta=("Revisar en el panel", f"{ADMIN_PANEL_URL}/quotes/{quote_id}"),
-    )
-    _enviar(admin_emails, subject, html)
-
-
-#: Página de pedidos del cliente en la tienda (Shopify redirige a la cuenta).
-STORE_ACCOUNT_URL = "https://www.aproclick.cl/account"
+    if not aprobada:
+        contenido += _p(
+            f"{_b('Qué hacer:')} la cotización quedó en «Pago rechazado» en el panel. Haz seguimiento "
+            "con el cliente o anúlala a mano si no vuelve a pagar.",
+            margen="0 0 20px 0",
+        )
+    contenido += _boton("Revisar en el panel", f"{ADMIN_PANEL_URL}/quotes/{quote_id}")
+    html = _correo(asunto=asunto, previa=previa, contenido=contenido, pie=PIE_EQUIPO, aviso=aviso)
+    _enviar(admin_emails, asunto, html)
 
 
 def notify_pago_credito_cliente(
@@ -579,68 +942,44 @@ def notify_pago_credito_cliente(
     if not contact_email:
         return
     if aprobado:
-        subject = f"Pago con Crédito Apro aprobado — pedido {order_name}"
-        preheader = f"El pago de tu pedido {order_name} fue aprobado y quedó pagado."
-        titulo = "Tu pago con crédito fue aprobado"
-        accent = "#1a7f37"
-        estado = "Pagado"
-        detalle = f"""
-          <p style="margin:0 0 14px 0;">
-            Aprobamos el pago con <b>Crédito Apro</b> del pedido
-            <b style="color:{BRAND_DARK};">{order_name}</b> de <b>{company_name}</b>.
-            El pedido ya quedó <b>pagado</b> y lo estamos preparando para el despacho;
-            te avisaremos cuando salga.
-          </p>
-        """
+        asunto = f"Pago aprobado: tu pedido {order_name} ya está en preparación"
+        previa = f"El pago con Crédito Apro de {company_name} quedó aprobado."
+        acento = "fue aprobado"
+        detalle = (
+            f"Aprobamos el pago con Crédito Apro del pedido {_b(order_name)} de {_b(company_name)}. "
+            "Ya quedó pagado y lo estamos preparando para el despacho. Te avisaremos cuando salga."
+        )
+        estado = _estado("Pagado", "ok")
     else:
-        subject = f"No pudimos aprobar el pago con crédito — pedido {order_name}"
-        preheader = f"El pago con Crédito Apro de tu pedido {order_name} no fue aprobado."
-        titulo = "Tu pago con crédito no fue aprobado"
-        accent = "#b42318"
-        estado = "Pendiente de pago"
-        detalle = f"""
-          <p style="margin:0 0 14px 0;">
-            No pudimos aprobar el pago con <b>Crédito Apro</b> del pedido
-            <b style="color:{BRAND_DARK};">{order_name}</b> de <b>{company_name}</b>.
-            El pedido <b>no se anuló</b>: sigue registrado y queda
-            <b>pendiente de pago</b>.
-          </p>
-          <p style="margin:0 0 14px 0;">
-            Para regularizarlo, escríbele a tu ejecutivo comercial de Apro.
-          </p>
-        """
-    total_block = ""
+        asunto = f"No pudimos aprobar el pago con crédito de tu pedido {order_name}"
+        previa = "Tu pedido sigue registrado y queda pendiente de pago."
+        acento = "no fue aprobado"
+        detalle = (
+            f"No pudimos aprobar el pago con Crédito Apro del pedido {_b(order_name)} de "
+            f"{_b(company_name)}. El pedido {_b('no se anuló')}: sigue registrado y queda pendiente de pago."
+        )
+        estado = _estado("Pendiente de pago", "pendiente")
+    filas = [("Pedido", escape(order_name))]
     if total:
-        total_block = f"""
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Total</td>
-            <td style="padding:6px 4px;font-weight:600;">{total}</td></tr>
-        """
-    content = f"""
-      <h1 style="margin:0 0 12px 0;font-size:20px;color:{BRAND_DARK};">
-        {titulo}
-      </h1>
-      <p style="margin:0 0 14px 0;">{f"Hola {contact_name}," if contact_name else "Hola,"}</p>
-      {detalle}
-      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%"
-             style="background:{BG_PAGE};border-radius:10px;padding:16px;">
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Pedido</td>
-            <td style="padding:6px 4px;font-weight:600;">{order_name}</td></tr>
-        {total_block}
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Medio de pago</td>
-            <td style="padding:6px 4px;font-weight:600;">Crédito Apro</td></tr>
-        <tr><td style="padding:6px 4px;color:{TEXT_MUTED};font-size:13px;">Estado</td>
-            <td style="padding:6px 4px;font-weight:600;color:{accent};">{estado}</td></tr>
-      </table>
-    """
-    html = _layout(
-        preheader=preheader,
-        content_html=content,
-        cta=("Ver mis pedidos", STORE_ACCOUNT_URL),
-        portal_apro=True,
+        filas.append(("Total", escape(total)))
+    filas += [("Medio de pago", "Crédito Apro"), ("Estado", estado)]
+    contenido = (
+        _antetitulo(f"Pedido {order_name}")
+        + _titulo("Tu pago con crédito", acento)
+        + _saludo(contact_name)
+        + _p(detalle)
+        + _datos(filas)
     )
-    _enviar([contact_email], subject, html)
+    if not aprobado:
+        contenido += _p(f"{_b('Para regularizarlo,')} escríbele a tu vendedor de APRO.", margen="0 0 20px 0")
+    contenido += _boton("Ver mis pedidos", STORE_ACCOUNT_URL)
+    html = _correo(asunto=asunto, previa=previa, contenido=contenido)
+    _enviar([contact_email], asunto, html)
 
 
+# ---------------------------------------------------------------------------
+# Crédito Apro
+# ---------------------------------------------------------------------------
 #: Tienda con UTM propia, para separar en Shopify Analytics las visitas que
 #: llegan desde este aviso de las de la campaña masiva (``credito-apro-activo``).
 STORE_CREDITO_APROBADO_URL = (
@@ -661,44 +1000,33 @@ def notify_credito_aprobado(
     """
     if not contact_email:
         return
-    paso = "padding:6px 0;vertical-align:top;"
-    numero = (
-        f"display:inline-block;width:24px;height:24px;line-height:24px;"
-        f"border-radius:12px;background:{BRAND_BUTTON};color:#FFFFFF;"
-        f"font-size:13px;font-weight:600;text-align:center;"
+    asunto = "Tu Crédito Apro ya está aprobado"
+    contenido = (
+        _antetitulo("Crédito Apro")
+        + _titulo("Tu crédito", "fue aprobado")
+        + _saludo(contact_name)
+        + _p(
+            f"Aprobamos el Crédito Apro de {_b(company_name)}. Desde ahora puedes pagar tus pedidos "
+            "en AproClick con ese medio de pago, directo en el checkout.",
+            margen="0 0 6px 0",
+        )
+        + _subtitulo("Cómo usarlo")
+        + _pasos([
+            "Inicia sesión en AproClick con tu cuenta de empresa.",
+            "Agrega al carro los productos que necesitas.",
+            "En el checkout, elige «Crédito Apro» como medio de pago.",
+        ])
+        + _boton("Comprar en AproClick", STORE_CREDITO_APROBADO_URL, margen="8px 0 24px 0")
+        + _p(
+            "Las condiciones de tu crédito son las acordadas con APRO. Si tienes dudas, "
+            "escríbele a tu vendedor.",
+            margen="0",
+            suave=True,
+        )
     )
-    content = f"""
-      <h1 style="margin:0 0 12px 0;font-size:22px;color:{BRAND_DARK};">
-        Tu crédito Apro fue aprobado
-      </h1>
-      <p style="margin:0 0 14px 0;">{f"Hola {contact_name}," if contact_name else "Hola,"}</p>
-      <p style="margin:0 0 14px 0;">
-        Te contamos que aprobamos el <b>crédito Apro</b> de
-        <b style="color:{BRAND_DARK};">{company_name}</b>. Desde ahora puedes pagar
-        tus pedidos en Apro Click con el método de pago <b>«Crédito Apro»</b>,
-        directamente en el checkout.
-      </p>
-      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%"
-             style="background:{BG_PAGE};border-radius:10px;padding:16px 18px;margin:6px 0 4px 0;">
-        <tr><td colspan="2" style="padding:0 0 8px 0;font-weight:600;color:{BRAND_DARK};">
-          ¿Cómo usarlo?
-        </td></tr>
-        <tr><td width="36" style="{paso}"><span style="{numero}">1</span></td>
-            <td style="{paso}">Inicia sesión en Apro Click con tu cuenta de empresa.</td></tr>
-        <tr><td width="36" style="{paso}"><span style="{numero}">2</span></td>
-            <td style="{paso}">Agrega los productos que necesitas al carrito.</td></tr>
-        <tr><td width="36" style="{paso}"><span style="{numero}">3</span></td>
-            <td style="{paso}">En el checkout, selecciona <b>«Crédito Apro»</b> como método de pago.</td></tr>
-      </table>
-      <p style="margin:16px 0 0 0;color:{TEXT_MUTED};font-size:13px;">
-        Las condiciones de tu crédito son las acordadas con Apro. Si tienes dudas,
-        escríbele a tu ejecutivo comercial.
-      </p>
-    """
-    html = _layout(
-        preheader=f"{company_name} ya puede pagar sus pedidos con Crédito Apro en Apro Click.",
-        content_html=content,
-        cta=("Comprar en Apro Click", STORE_CREDITO_APROBADO_URL),
-        portal_apro=True,
+    html = _correo(
+        asunto=asunto,
+        previa=f"{company_name} ya puede pagar sus pedidos con Crédito Apro.",
+        contenido=contenido,
     )
-    _enviar([contact_email], "Tu crédito Apro fue aprobado", html)
+    _enviar([contact_email], asunto, html)
