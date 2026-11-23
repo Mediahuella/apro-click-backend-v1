@@ -1,8 +1,9 @@
 """Sincronización de CompanyLocation ↔ Catálogos B2B en Shopify.
 
 Se invoca desde ``CompanyService.update_company`` cuando cambia ``company_type``.
-Quita la location de la empresa del catálogo del segmento anterior y la agrega
-al catálogo del segmento nuevo (si los catálogos ya existen en Shopify).
+Quita las locations de la empresa de los catálogos de los demás segmentos (no
+solo del anterior, por si Shopify estaba desfasado del CRM) y las agrega al
+catálogo del segmento nuevo (si los catálogos ya existen en Shopify).
 
 Mapeo ``company_type`` → segmento B2B:
   SMALL  → PYME
@@ -226,23 +227,29 @@ def sync_company_catalog(
 
     resultado = "ok"
 
-    # Quitar del catálogo anterior.
-    if old_segment:
-        old_catalog = _get_catalog_gid(old_segment)
-        if old_catalog:
-            try:
-                _catalog_context_update(shop_domain, access_token, old_catalog, remove=location_gids)
-                logger.info(
-                    "sync_company_catalog: locations quitadas del catálogo anterior",
-                    extra={"segment": old_segment, "locations": len(location_gids)},
-                )
-            except Exception as e:
-                logger.warning(
-                    "sync_company_catalog: no se pudo quitar del catálogo %s — %s",
-                    old_segment,
-                    e,
-                )
-                resultado = "error"
+    # Quitar de los catálogos de todos los demás segmentos, no solo del anterior:
+    # si Shopify y el CRM ya estaban desfasados (p. ej. CRM en PYME y Shopify en
+    # Gran Empresa), quitar solo del segmento anterior dejaba la empresa en dos
+    # catálogos. Quitar una location que no está en el catálogo no da error.
+    for segment in COMPANY_TYPE_TO_SEGMENT.values():
+        if segment == new_segment:
+            continue
+        catalog = _get_catalog_gid(segment)
+        if not catalog:
+            continue
+        try:
+            _catalog_context_update(shop_domain, access_token, catalog, remove=location_gids)
+            logger.info(
+                "sync_company_catalog: locations quitadas del catálogo",
+                extra={"segment": segment, "locations": len(location_gids)},
+            )
+        except Exception as e:
+            logger.warning(
+                "sync_company_catalog: no se pudo quitar del catálogo %s — %s",
+                segment,
+                e,
+            )
+            resultado = "error"
 
     # Agregar al catálogo nuevo.
     if new_segment:
