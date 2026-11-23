@@ -10,6 +10,7 @@ from aws_lambda_powertools.event_handler.exceptions import (
     BadRequestError,
     InternalServerError,
     UnauthorizedError,
+    ServiceError,
 )
 from aws_lambda_powertools.utilities.typing import LambdaContext
 
@@ -38,7 +39,7 @@ for path in possible_shared_paths:
 # ============================================================================
 # IMPORTS DESPUES DE CONFIGURAR PATHS
 # ============================================================================
-from services.auth_service import AuthService
+from services.auth_service import AuthService, SoloConectorError
 
 logger = Logger()
 tracer = Tracer()
@@ -66,6 +67,8 @@ def login():
 
     except BadRequestError:
         raise
+    except SoloConectorError as e:
+        raise ServiceError(403, str(e))
     except ValueError as e:
         raise UnauthorizedError(str(e))
     except PermissionError as e:
@@ -93,6 +96,8 @@ def refresh():
 
     except BadRequestError:
         raise
+    except SoloConectorError as e:
+        raise ServiceError(403, str(e))
     except Exception as e:
         error_code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
         if error_code in ("NotAuthorizedException", "UserNotFoundException"):
@@ -118,6 +123,8 @@ def change_first_time_password():
 
     except BadRequestError:
         raise
+    except SoloConectorError as e:
+        raise ServiceError(403, str(e))
     except Exception as e:
         error_code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
         if error_code == "InvalidPasswordException":

@@ -281,6 +281,9 @@ class UserService:
                 email=email,
                 temporary_password=temporary_password,
                 attributes=cognito_attrs,
+                # El trigger CustomMessage arma la invitación según el rol
+                # (panel o conector IA).
+                client_metadata={"role": role},
             )
             cognito_created = True
             cognito_user = cognito_response["User"]

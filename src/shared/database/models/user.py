@@ -8,7 +8,9 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database.base import Base, DictMixin, TimestampMixin
 
-VALID_ROLES = frozenset({"SUPERADMIN", "ADMIN", "SALES", "KPI_VISUALIZERS"})
+# MCP = «Conector IA»: solo usa el conector MCP (servicio `mcp`); sin acceso al panel
+# ni correos internos.
+VALID_ROLES = frozenset({"SUPERADMIN", "ADMIN", "SALES", "KPI_VISUALIZERS", "MCP"})
 VALID_STATUSES = frozenset({"ACTIVE", "DISABLED", "PENDING"})
 
 ROLE_TO_COGNITO_GROUP: dict[str, str] = {
@@ -16,6 +18,7 @@ ROLE_TO_COGNITO_GROUP: dict[str, str] = {
     "ADMIN": "admin",
     "SALES": "sales",
     "KPI_VISUALIZERS": "kpi_visualizers",
+    "MCP": "mcp",
 }
 
 _LEGACY_ROLE: dict[str, str] = {
@@ -23,6 +26,7 @@ _LEGACY_ROLE: dict[str, str] = {
     "admin": "ADMIN",
     "sales": "SALES",
     "kpi_visualizers": "KPI_VISUALIZERS",
+    "mcp": "MCP",
 }
 
 _LEGACY_STATUS: dict[str, str] = {
@@ -52,7 +56,7 @@ class User(Base, TimestampMixin, DictMixin):
     __tablename__ = "users"
     __table_args__ = (
         CheckConstraint(
-            "role IN ('SUPERADMIN', 'ADMIN', 'SALES', 'KPI_VISUALIZERS')",
+            "role IN ('SUPERADMIN', 'ADMIN', 'SALES', 'KPI_VISUALIZERS', 'MCP')",
             name="ck_users_role",
         ),
         CheckConstraint(

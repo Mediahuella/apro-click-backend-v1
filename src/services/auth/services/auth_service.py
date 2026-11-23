@@ -49,6 +49,28 @@ from database.models.user import User
 
 logger = Logger()
 
+#: Roles que no pueden usar el panel (solo el conector MCP).
+ROLES_SIN_PANEL = frozenset({"MCP"})
+MENSAJE_SOLO_CONECTOR = (
+    "Tu usuario solo tiene acceso al conector IA de Apro Click, no al panel de administración."
+)
+
+
+class SoloConectorError(PermissionError):
+    """El usuario existe y su clave es válida, pero su rol no entra al panel (403)."""
+
+
+def _sub_de_token(token: str) -> str | None:
+    """`sub` de un JWT de Cognito recién emitido por Cognito (sin verificar firma)."""
+    import base64
+    import json
+
+    try:
+        cuerpo = token.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(cuerpo + "=" * (-len(cuerpo) % 4))).get("sub")
+    except Exception:  # noqa: BLE001
+        return None
+
 
 class AuthService:
     """Handles authentication flows against Cognito."""
@@ -65,6 +87,9 @@ class AuthService:
 
         if user.status == "DISABLED":
             raise PermissionError("User account is disabled")
+
+        if user.role in ROLES_SIN_PANEL:
+            raise SoloConectorError(MENSAJE_SOLO_CONECTOR)
 
         response = initiate_auth(email, password)
 
@@ -95,6 +120,13 @@ class AuthService:
         """Renueva access/id token a partir del refresh token (no rota el refresh token)."""
         response = refresh_auth(refresh_token)
         auth_result = response["AuthenticationResult"]
+        # Un usuario que pasó a rol MCP no puede seguir renovando una sesión del panel.
+        sub = _sub_de_token(auth_result["AccessToken"])
+        if sub:
+            with get_session() as session:
+                role = session.execute(select(User.role).where(User.cognito_sub == sub)).scalar_one_or_none()
+            if role in ROLES_SIN_PANEL:
+                raise SoloConectorError(MENSAJE_SOLO_CONECTOR)
         logger.info("Session refreshed")
         return {
             "access_token": auth_result["AccessToken"],
@@ -110,6 +142,10 @@ class AuthService:
         session: str,
     ) -> dict[str, Any]:
         """Respond to NEW_PASSWORD_REQUIRED challenge after first login."""
+        with get_session() as db:
+            role = db.execute(select(User.role).where(User.email == email)).scalar_one_or_none()
+        if role in ROLES_SIN_PANEL:
+            raise SoloConectorError(MENSAJE_SOLO_CONECTOR)
         response = respond_to_auth_challenge(
             session=session,
             challenge_name="NEW_PASSWORD_REQUIRED",

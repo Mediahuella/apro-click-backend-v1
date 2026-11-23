@@ -42,6 +42,12 @@ provider:
             - Fn::ImportValue: apro-click-${self:provider.stage}-cognito-user-pool-arn
 
 functions:
+  # Trigger CustomMessage del User Pool (stack users lo referencia por nombre):
+  # correos de invitación y de restablecer clave con la gráfica de Apro Click.
+  cognitoCustomMessage:
+    handler: handlers/cognito_custom_message.lambda_handler
+    timeout: 5
+
   health:
     handler: handlers/health.lambda_handler
     events:
@@ -90,3 +96,14 @@ functions:
       - httpApi:
           path: /api/v1/auth/logout
           method: post
+
+resources:
+  Resources:
+    CognitoCustomMessagePermission:
+      Type: AWS::Lambda::Permission
+      Properties:
+        FunctionName: !GetAtt CognitoCustomMessageLambdaFunction.Arn
+        Action: lambda:InvokeFunction
+        Principal: cognito-idp.amazonaws.com
+        SourceArn:
+          Fn::ImportValue: apro-click-${self:provider.stage}-cognito-user-pool-arn

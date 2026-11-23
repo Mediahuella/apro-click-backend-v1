@@ -84,9 +84,13 @@ def _require_panel_user() -> dict:
     if not token:
         raise UnauthorizedError("Se requiere Authorization: Bearer con access token")
     try:
-        return get_user_by_cognito_access_token(token)
+        user = get_user_by_cognito_access_token(token)
     except PermissionError as e:
         raise UnauthorizedError(str(e))
+    # El rol MCP («Conector IA») solo usa el conector MCP, no el panel.
+    if str(user.get("role") or "").upper() == "MCP":
+        raise ForbiddenError("Tu usuario solo tiene acceso al conector IA, no al panel")
+    return user
 
 
 #: Roles que administran empresas (edición general, vendedor asignado, borrado).

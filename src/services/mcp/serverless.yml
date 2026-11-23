@@ -1,0 +1,129 @@
+service: apro-click-admin-mcp
+frameworkVersion: '4'
+
+useDotenv: true
+
+# Conector MCP remoto (Streamable HTTP + OAuth) para Claude, Cursor, Codex, etc.
+# Solo lectura: BD con el rol aproclick_mcp_ro (MCP_DATABASE_URL) y Admin API de
+# Shopify solo con queries. Acceso: usuarios de Cognito SUPERADMIN/ADMIN activos.
+# Ver README.md de este servicio.
+
+custom:
+  serviceSlug: mcp
+  # Igual que src/serverless.pythonRequirements.yml pero sin `slim`: slim borra los
+  # dist-info y `mcp` lee su versión con importlib.metadata al importarse.
+  pythonRequirements:
+    dockerizePip: true
+    layer:
+      name: McpPythonRequirementsLambdaLayer
+      description: Dependencias del servicio mcp
+      compatibleRuntimes:
+        - python3.13
+    slim: false
+    strip: false
+    noDeps:
+      - boto3
+      - botocore
+    pipCmdExtraArgs:
+      - --no-cache-dir
+
+package:
+  individually: true
+  patterns:
+    - 'run.sh'
+    - 'handlers/**/*.py'
+    - 'services/**/*.py'
+    - 'shared/**/*.py'
+    - '!**/.requirements.zip'
+    - '!**/*.zip'
+    - '!**/.serverless/**'
+    - '!**/node_modules/**'
+    - '!**/.venv/**'
+    - '!**/__pycache__/**'
+    - '!**/*.pyc'
+    - '!**/tests/**'
+    - '!**/*.md'
+    - '!**/requirements.txt'
+    - '!**/serverless.yml'
+    - '!**/.DS_Store'
+
+provider:
+  name: aws
+  runtime: python3.13
+  region: us-east-2
+  stage: ${opt:stage, 'dev'}
+  memorySize: 1024
+  timeout: 29
+  # Sin el layer de Powertools: trae un typing_extensions viejo que pisa al que
+  # necesitan mcp/anyio (Serverless siempre pone primero su layer de requirements).
+  layers:
+    - { Ref: PythonRequirementsLambdaLayer }
+    # AWS Lambda Web Adapter 0.9.1: corre uvicorn dentro de la Lambda.
+    - 'arn:aws:lambda:${self:provider.region}:753240598075:layer:LambdaAdapterLayerX86:25'
+  httpApi:
+    payload: '2.0'
+  environment:
+    STAGE: ${self:provider.stage}
+    REGION: ${self:provider.region}
+    AWS_LAMBDA_EXEC_WRAPPER: /opt/bootstrap
+    AWS_LWA_PORT: '8080'
+    AWS_LWA_READINESS_CHECK_PATH: /health
+    # URL pública = issuer OAuth: el dominio propio servido por CloudFront (stack
+    # gateway). Cambiarla obliga a los clientes ya conectados a volver a autenticarse.
+    MCP_PUBLIC_BASE_URL: ${env:MCP_PUBLIC_BASE_URL, 'https://aproclick-api.mediahuella.com'}
+    MCP_OAUTH_TABLE: apro-click-${self:provider.stage}-mcp-oauth
+    # Rol de solo lectura (scripts/crear_rol_mcp_readonly.py). Sin default: el deploy
+    # falla si falta, para no caer nunca en el usuario con escritura.
+    MCP_DATABASE_URL: ${env:MCP_DATABASE_URL}
+    SHOPIFY_SHOP: ${env:SHOPIFY_SHOP, 'aproclick.myshopify.com'}
+    SHOPIFY_API_VERSION: ${env:SHOPIFY_API_VERSION, '2026-04'}
+    # Recomendado: token de una app personalizada solo con scopes read_*.
+    MCP_SHOPIFY_ADMIN_TOKEN: ${env:MCP_SHOPIFY_ADMIN_TOKEN, env:SHOPIFY_ADMIN_TOKEN, ''}
+    COGNITO_USER_POOL_ID:
+      Fn::ImportValue: apro-click-${self:provider.stage}-cognito-user-pool-id
+    COGNITO_APP_CLIENT_ID:
+      Fn::ImportValue: apro-click-${self:provider.stage}-cognito-app-client-id
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - cognito-idp:AdminInitiateAuth
+            - cognito-idp:AdminRespondToAuthChallenge
+          Resource:
+            - Fn::ImportValue: apro-click-${self:provider.stage}-cognito-user-pool-arn
+        - Effect: Allow
+          Action:
+            - dynamodb:PutItem
+            - dynamodb:GetItem
+            - dynamodb:DeleteItem
+          Resource:
+            - !GetAtt McpOAuthTable.Arn
+
+functions:
+  server:
+    handler: run.sh
+    events:
+      - httpApi: '*'
+
+resources:
+  Resources:
+    McpOAuthTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: apro-click-${self:provider.stage}-mcp-oauth
+        BillingMode: PAY_PER_REQUEST
+        TimeToLiveSpecification:
+          AttributeName: ttl
+          Enabled: true
+        AttributeDefinitions:
+          - AttributeName: PK
+            AttributeType: S
+        KeySchema:
+          - AttributeName: PK
+            KeyType: HASH
+
+  Outputs:
+    McpUrl:
+      Description: URL del endpoint MCP
+      Value: !Join ['', [!GetAtt HttpApi.ApiEndpoint, '/mcp']]

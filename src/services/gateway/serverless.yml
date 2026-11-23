@@ -1,0 +1,201 @@
+# Dominio propio de la API: CloudFront delante de las HTTP APIs de cada servicio.
+#
+# API Gateway no deja montar varias HTTP APIs bajo un mismo dominio sin quitarles
+# el prefijo de la ruta; CloudFront enruta por ruta y pasa la ruta intacta, así que
+# cada servicio sigue recibiendo `/api/v1/...` igual que por su URL execute-api
+# (que sigue funcionando). Sin caché, con todos los headers (salvo Host), query y
+# body: Authorization, X-Api-Key y la HMAC de los webhooks de Shopify llegan iguales.
+#
+# Requisitos:
+#   - Certificado ACM en us-east-1 para el dominio (ARN en .env: API_DOMAIN_CERT_ARN).
+#   - Los stacks de origen ya desplegados (se leen sus outputs HttpApiId / WsApiId).
+#   - CNAME `aproclick-api` → output DistributionDomainName en Cloudflare, en modo
+#     «solo DNS» (nube gris).
+# Cuota de la cuenta: 20 comportamientos por distribución (hoy se usan 16).
+# Los `/api/v1/health-<svc>` no tienen comportamiento: se consultan por execute-api.
+service: apro-click-admin-gateway
+frameworkVersion: '4'
+
+useDotenv: true
+
+custom:
+  dominio: ${env:API_DOMAIN, 'aproclick-api.mediahuella.com'}
+
+provider:
+  name: aws
+  region: us-east-2
+  stage: ${opt:stage, 'dev'}
+
+resources:
+  Resources:
+    ApiDistribution:
+      Type: AWS::CloudFront::Distribution
+      Properties:
+        DistributionConfig:
+          Enabled: true
+          Comment: Apro Click API (${self:custom.dominio})
+          Aliases:
+            - ${self:custom.dominio}
+          ViewerCertificate:
+            AcmCertificateArn: ${env:API_DOMAIN_CERT_ARN}
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          HttpVersion: http2and3
+          IPV6Enabled: true
+          PriceClass: PriceClass_All
+          Origins:
+          - Id: api-auth
+            DomainName: ${cf:apro-click-admin-auth-${self:provider.stage}.HttpApiId}.execute-api.${self:provider.region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+          - Id: api-users
+            DomainName: ${cf:apro-click-admin-users-${self:provider.stage}.HttpApiId}.execute-api.${self:provider.region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+          - Id: api-companies
+            DomainName: ${cf:apro-click-admin-companies-${self:provider.stage}.HttpApiId}.execute-api.${self:provider.region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+          - Id: api-company-registration
+            DomainName: ${cf:apro-click-admin-company-registration-${self:provider.stage}.HttpApiId}.execute-api.${self:provider.region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+          - Id: api-invoices
+            DomainName: ${cf:apro-click-admin-invoices-${self:provider.stage}.HttpApiId}.execute-api.${self:provider.region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+          - Id: api-orders
+            DomainName: ${cf:apro-click-admin-orders-${self:provider.stage}.HttpApiId}.execute-api.${self:provider.region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+          - Id: api-prices
+            DomainName: ${cf:apro-click-admin-prices-${self:provider.stage}.HttpApiId}.execute-api.${self:provider.region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+          - Id: api-quotes
+            DomainName: ${cf:apro-click-admin-quotes-${self:provider.stage}.HttpApiId}.execute-api.${self:provider.region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+          - Id: api-shipping
+            DomainName: ${cf:apro-click-admin-shipping-${self:provider.stage}.HttpApiId}.execute-api.${self:provider.region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+          - Id: api-shopify
+            DomainName: ${cf:apro-click-admin-shopify-${self:provider.stage}.HttpApiId}.execute-api.${self:provider.region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+          - Id: api-chat
+            DomainName: ${cf:apro-click-admin-chat-${self:provider.stage}.HttpApiId}.execute-api.${self:provider.region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+          - Id: api-error-logs
+            DomainName: ${cf:apro-click-admin-error-logs-${self:provider.stage}.HttpApiId}.execute-api.${self:provider.region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+          - Id: api-chat-ws
+            DomainName: ${cf:apro-click-admin-chat-ws-${self:provider.stage}.WsApiId}.execute-api.${self:provider.region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+          - Id: api-mcp
+            DomainName: ${cf:apro-click-admin-mcp-${self:provider.stage}.HttpApiId}.execute-api.${self:provider.region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+          # Por defecto → conector MCP (/mcp, /login, /authorize, /token, /register,
+          # /revoke, /.well-known/*, /health).
+          DefaultCacheBehavior:
+            TargetOriginId: api-mcp
+            <<: &comportamiento
+              ViewerProtocolPolicy: https-only
+              AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+              CachedMethods: [GET, HEAD]
+              Compress: true
+              # Managed-CachingDisabled
+              CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+              # Managed-AllViewerExceptHostHeader
+              OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+          CacheBehaviors:
+          - PathPattern: '/api/v1/auth*'
+            TargetOriginId: api-auth
+            <<: *comportamiento
+          - PathPattern: '/api/v1/users*'
+            TargetOriginId: api-users
+            <<: *comportamiento
+          - PathPattern: '/api/v1/companies*'
+            TargetOriginId: api-companies
+            <<: *comportamiento
+          - PathPattern: '/api/v1/storefront/company*'
+            TargetOriginId: api-companies
+            <<: *comportamiento
+          - PathPattern: '/api/v1/company-registration-requests*'
+            TargetOriginId: api-company-registration
+            <<: *comportamiento
+          - PathPattern: '/api/v1/storefront/invoices*'
+            TargetOriginId: api-invoices
+            <<: *comportamiento
+          - PathPattern: '/api/v1/orders*'
+            TargetOriginId: api-orders
+            <<: *comportamiento
+          - PathPattern: '/api/v1/inventory*'
+            TargetOriginId: api-orders
+            <<: *comportamiento
+          - PathPattern: '/api/v1/prices*'
+            TargetOriginId: api-prices
+            <<: *comportamiento
+          - PathPattern: '/api/v1/quotes*'
+            TargetOriginId: api-quotes
+            <<: *comportamiento
+          - PathPattern: '/api/v1/shipping*'
+            TargetOriginId: api-shipping
+            <<: *comportamiento
+          - PathPattern: '/api/v1/shopify*'
+            TargetOriginId: api-shopify
+            <<: *comportamiento
+          - PathPattern: '/api/checkout*'
+            TargetOriginId: api-shopify
+            <<: *comportamiento
+          - PathPattern: '/api/v1/chat*'
+            TargetOriginId: api-chat
+            <<: *comportamiento
+          - PathPattern: '/api/v1/error-logs*'
+            TargetOriginId: api-error-logs
+            <<: *comportamiento
+          - PathPattern: '/dev'
+            TargetOriginId: api-chat-ws
+            <<: *comportamiento
+
+  Outputs:
+    DistributionId:
+      Value: !Ref ApiDistribution
+    DistributionDomainName:
+      Description: Destino del CNAME del dominio en Cloudflare (solo DNS)
+      Value: !GetAtt ApiDistribution.DomainName
+    ApiUrl:
+      Value: https://${self:custom.dominio}

@@ -38,8 +38,13 @@ def admin_create_user(
     temporary_password: str | None = None,
     attributes: dict[str, str] | None = None,
     suppress_invitation: bool = False,
+    client_metadata: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Create a user in Cognito and return the full response."""
+    """Create a user in Cognito and return the full response.
+
+    ``client_metadata`` llega al trigger CustomMessage del pool (stack ``users``),
+    p. ej. ``{"role": "MCP"}`` para armar la invitación del conector IA.
+    """
     client = _get_cognito_client()
     user_pool_id = get_user_pool_id()
 
@@ -62,6 +67,8 @@ def admin_create_user(
         params["TemporaryPassword"] = temporary_password
     if suppress_invitation:
         params["MessageAction"] = "SUPPRESS"
+    if client_metadata:
+        params["ClientMetadata"] = client_metadata
 
     logger.info("Creating Cognito user", extra={"email": email})
     return client.admin_create_user(**params)
@@ -191,13 +198,16 @@ def respond_to_auth_challenge(
     )
 
 
-def forgot_password(email: str) -> dict[str, Any]:
-    """Initiate forgot-password flow (sends code to user email)."""
+def forgot_password(email: str, client_metadata: dict[str, str] | None = None) -> dict[str, Any]:
+    """Initiate forgot-password flow (sends code to user email).
+
+    ``client_metadata`` llega al trigger CustomMessage (p. ej. ``{"origen": "mcp"}``).
+    """
     client = _get_cognito_client()
-    return client.forgot_password(
-        ClientId=get_app_client_id(),
-        Username=email,
-    )
+    params: dict[str, Any] = {"ClientId": get_app_client_id(), "Username": email}
+    if client_metadata:
+        params["ClientMetadata"] = client_metadata
+    return client.forgot_password(**params)
 
 
 def confirm_forgot_password(

@@ -167,11 +167,17 @@ resources:
             AttributeDataType: String
             Mutable: true
             Required: false
+        # Correos de invitación y restablecer clave con la gráfica de Apro Click.
+        # La Lambda vive en el stack auth (deployar auth antes que users): se
+        # referencia por nombre para no crear una dependencia circular.
+        LambdaConfig:
+          CustomMessage: arn:aws:lambda:${self:provider.region}:${aws:accountId}:function:apro-click-admin-auth-${self:provider.stage}-cognitoCustomMessage
         AdminCreateUserConfig:
           AllowAdminCreateUserOnly: true
           InviteMessageTemplate:
-            EmailSubject: 'Bienvenido a Apro Click Admin'
-            EmailMessage: 'Tu usuario es {username} y tu contraseña temporal es {####}'
+            # Respaldo: solo se usa si falla el trigger CustomMessage (stack auth).
+            EmailSubject: 'Tu acceso a Apro Click'
+            EmailMessage: 'Tu usuario es {username} y tu clave temporal es {####}. Ingresa en https://aproclick.mediahuella.com/login'
 
     # -----------------------------------------------------------------
     # Cognito App Client (server-side, no secret)
@@ -223,6 +229,14 @@ resources:
         UserPoolId: !Ref CognitoUserPool
         Description: Sales team
         Precedence: 20
+
+    CognitoGroupMcp:
+      Type: AWS::Cognito::UserPoolGroup
+      Properties:
+        GroupName: mcp
+        UserPoolId: !Ref CognitoUserPool
+        Description: Conector IA (solo MCP, sin acceso al panel)
+        Precedence: 40
 
     CognitoGroupKpiVisualizers:
       Type: AWS::Cognito::UserPoolGroup
