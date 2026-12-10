@@ -315,21 +315,42 @@ mutation agregarFacturacion($input: OrderInput!) {
 }
 """
 
-#: Pedidos que no pasan por la extensión ``manejo-factura`` del checkout:
-#: Draft Orders completados desde el admin o pagados con su link, y los que
-#: completa la propia app (``source_name`` = id numérico de la app).
-DRAFT_ORDER_SOURCE = "shopify_draft_order"
-BILLING_KEY_ATTRIBUTE = "Rut"
+#: Datos de facturación que escribe la extensión ``manejo-factura`` del checkout
+#: (``Documento`` no cuenta: la extensión lo fija siempre).
+BILLING_ATTRIBUTE_KEYS = ("Rut", "Razon Social", "Giro", "Region", "Dirección", "Vendedor")
 
 
 def _needs_billing_attributes(order: dict[str, Any]) -> bool:
-    """Pedido B2B que viene de un Draft Order y no trae los datos de facturación."""
-    source = str(order.get("source_name") or "").strip()
-    if source != DRAFT_ORDER_SOURCE and not source.isdigit():
-        return False
+    """Pedido B2B al que le falta alguno de los datos de facturación.
+
+    No pasan por la extensión los Draft Orders completados desde el admin y los
+    que completa la app, y la extensión escribe los datos de a uno: si el
+    checkout se cierra a la mitad, el pedido queda con ``Documento`` y ``Rut``
+    y nada más (#1180, #1189). Antes solo se revisaba ``Rut`` y esos pedidos
+    quedaban incompletos.
+    """
     if not _shopify_b2b_company_id_from_order_payload(order):
         return False
-    return BILLING_KEY_ATTRIBUTE not in _note_attributes(order)
+    attrs = _note_attributes(order)
+    return any(not str(attrs.get(k) or "").strip() for k in BILLING_ATTRIBUTE_KEYS)
+
+
+def _billing_attributes_missing(
+    order: dict[str, Any], billing: list[dict[str, str]]
+) -> list[str]:
+    """Claves que el CRM puede aportar y que el pedido no trae (o trae vacías).
+
+    Si el CRM no tiene un dato (p. ej. empresa sin vendedor), no se reintenta
+    en cada ``orders/updated``.
+    """
+    attrs = _note_attributes(order)
+    return [
+        a["key"]
+        for a in billing
+        if a["key"] in BILLING_ATTRIBUTE_KEYS
+        and str(a.get("value") or "").strip()
+        and not str(attrs.get(a["key"]) or "").strip()
+    ]
 
 
 def _add_billing_attributes(
@@ -341,8 +362,9 @@ def _add_billing_attributes(
     """Agrega al pedido los datos de facturación que escribe el checkout.
 
     ``orderUpdate`` reemplaza la lista completa de atributos, así que se
-    conservan los que ya traía el pedido (p. ej. ``fecha_retiro``). El
-    ``orders/updated`` que dispara ya trae ``Rut`` y no vuelve a entrar aquí.
+    conservan los que ya traía el pedido (p. ej. ``fecha_retiro``); un dato
+    que ya venía con valor no se pisa. El ``orders/updated`` que dispara ya
+    trae los datos y ``_billing_attributes_missing`` lo deja pasar.
     Best-effort: si falla, el pedido igual queda guardado.
     """
     order_gid = order.get("admin_graphql_api_id") or (
@@ -350,7 +372,10 @@ def _add_billing_attributes(
     )
     existentes = _note_attributes(order)
     nuevos = {a["key"]: a["value"] for a in billing}
-    merged = {**nuevos, **{k: v for k, v in existentes.items() if k not in nuevos}}
+    merged = {
+        **{k: v for k, v in nuevos.items() if not str(existentes.get(k) or "").strip()},
+        **{k: v for k, v in existentes.items() if str(v or "").strip() or k not in nuevos},
+    }
     try:
         data = graphql_call(
             shop_domain,
@@ -372,8 +397,12 @@ def _add_billing_attributes(
             )
         else:
             logger.info(
-                "Datos de facturación agregados al pedido desde Draft Order",
-                extra={"order_gid": order_gid, "order_name": order.get("name")},
+                "Datos de facturación agregados al pedido",
+                extra={
+                    "order_gid": order_gid,
+                    "order_name": order.get("name"),
+                    "faltaban": _billing_attributes_missing(order, billing),
+                },
             )
     except Exception:  # noqa: BLE001 — best-effort
         logger.exception(
@@ -619,6 +648,8 @@ def upsert_from_shopify_payload(
             billing = atributos_pedido(
                 session, _shopify_b2b_company_id_from_order_payload(order) or ""
             )
+            if not _billing_attributes_missing(order, billing):
+                billing = []
             billing_with = (inst.shop_domain, inst.shopify_access_token.strip())
         # Cierre del ciclo de cotización (best-effort) si el pedido viene de un draft.
         _close_quote_for_order(
