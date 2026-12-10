@@ -4,8 +4,9 @@ frameworkVersion: '4'
 useDotenv: true
 
 # Conector MCP remoto (Streamable HTTP + OAuth) para Claude, Cursor, Codex, etc.
-# Solo lectura: BD con el rol aproclick_mcp_ro (MCP_DATABASE_URL) y Admin API de
-# Shopify solo con queries. Acceso: usuarios de Cognito SUPERADMIN/ADMIN activos.
+# BD de solo lectura con el rol aproclick_mcp_ro (MCP_DATABASE_URL). Shopify: queries
+# libres y, con permiso por usuario (users.mcp_permissions), mutations fijas de productos,
+# colecciones y canales. Acceso: usuarios de Cognito SUPERADMIN/ADMIN/MCP activos.
 # Ver README.md de este servicio.
 
 custom:
@@ -77,7 +78,7 @@ provider:
     MCP_DATABASE_URL: ${env:MCP_DATABASE_URL}
     SHOPIFY_SHOP: ${env:SHOPIFY_SHOP, 'aproclick.myshopify.com'}
     SHOPIFY_API_VERSION: ${env:SHOPIFY_API_VERSION, '2026-04'}
-    # Recomendado: token de una app personalizada solo con scopes read_*.
+    # Debe tener write_products y read_/write_publications (herramientas con permiso).
     MCP_SHOPIFY_ADMIN_TOKEN: ${env:MCP_SHOPIFY_ADMIN_TOKEN, env:SHOPIFY_ADMIN_TOKEN, ''}
     COGNITO_USER_POOL_ID:
       Fn::ImportValue: apro-click-${self:provider.stage}-cognito-user-pool-id

@@ -23,6 +23,9 @@ from dataclasses import dataclass
 from typing import Any
 
 ROLES_PERMITIDOS = frozenset({"SUPERADMIN", "ADMIN", "MCP"})
+#: Permisos extra por usuario (``users.mcp_permissions``, migración 036). Se asignan
+#: a mano a cada usuario; ningún rol los trae por defecto.
+PERMISOS_VALIDOS = frozenset({"read_products", "write_products"})
 ESTADOS_PERMITIDOS = frozenset({"ACTIVE", "PENDING"})
 _CACHE_SEGUNDOS = 60
 
@@ -35,6 +38,10 @@ class Usuario:
     email: str
     nombre: str
     role: str
+    permisos: frozenset[str] = frozenset()
+
+    def tiene(self, permiso: str) -> bool:
+        return permiso in self.permisos
 
 
 @dataclass(frozen=True)
@@ -104,7 +111,8 @@ class UsuariosBd:
         assert columna in {"id", "cognito_sub", "email"}
         condicion = "lower(email) = lower(%(v)s)" if columna == "email" else f"{columna}::text = %(v)s"
         resultado = filas(
-            f"""SELECT id, email, given_name, family_name, role, status
+            f"""SELECT id, email, given_name, family_name, role, status,
+                       coalesce(mcp_permissions, '{{}}') AS mcp_permissions
                   FROM users WHERE {condicion} LIMIT 1""",
             {"v": valor},
         )
@@ -147,7 +155,9 @@ def _a_usuario(fila: dict[str, Any] | None) -> Usuario | None:
         return None
     assert fila is not None
     nombre = f"{fila.get('given_name') or ''} {fila.get('family_name') or ''}".strip()
-    return Usuario(id=str(fila["id"]), email=fila["email"], nombre=nombre, role=str(fila["role"]).upper())
+    permisos = frozenset(p.strip().lower() for p in (fila.get("mcp_permissions") or [])) & PERMISOS_VALIDOS
+    return Usuario(id=str(fila["id"]), email=fila["email"], nombre=nombre, role=str(fila["role"]).upper(),
+                   permisos=permisos)
 
 
 _SIN_ACCESO = (

@@ -37,7 +37,9 @@ from mcp.server.fastmcp import FastMCP  # noqa: E402
 from starlette.requests import Request  # noqa: E402
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response  # noqa: E402
 
-from services import tools  # noqa: E402
+from mcp.types import ToolAnnotations  # noqa: E402
+
+from services import tools, tools_productos  # noqa: E402
 from services.login_page import (  # noqa: E402
     pagina_clave_nueva,
     pagina_codigo,
@@ -60,7 +62,10 @@ INSTRUCCIONES = (
     "(buscar_empresas, ver_empresa, listar_cotizaciones, ver_cotizacion, listar_pedidos, "
     "shopify_*). Para preguntas ad hoc usa esquema_bd y luego consultar_sql. Montos de pedidos: "
     "subtotal_price = neto sin IVA ni despacho. Fechas en UTC; la operación es en America/Santiago. "
-    "Los datos incluyen información personal de clientes: no los compartas fuera de lo pedido."
+    "Los datos incluyen información personal de clientes: no los compartas fuera de lo pedido. "
+    "Las herramientas marcadas [Requiere permiso …] (productos, colecciones y canales de venta) solo "
+    "funcionan para usuarios con ese permiso; las de escritura cambian la tienda PRODUCTIVA: confirma "
+    "con el usuario antes de crear, editar, publicar o eliminar, y nunca borres sin confirmación explícita."
 )
 
 store = store_desde_entorno()
@@ -86,17 +91,36 @@ mcp = FastMCP(
 )
 
 
+class PermisoDenegado(ValueError):
+    """El usuario no tiene el permiso que exige la herramienta."""
+
+
+def _exigir_permiso(permiso: str | None, subject: str | None) -> None:
+    """Las herramientas de ``tools_productos`` exigen un permiso de ``users.mcp_permissions``,
+    releído con la caché corta de ``ServicioUsuarios`` (quitarlo corta el acceso en ≤ 60 s)."""
+    if not permiso:
+        return
+    usuario = usuarios.vigente(subject) if subject else None
+    if usuario is None or not usuario.tiene(permiso):
+        raise PermisoDenegado(
+            f"No tienes el permiso «{permiso}» en el conector. Pide a un administrador de Apro Click que te lo asigne."
+        )
+
+
 def _con_auditoria(fn):
-    """Registra quién llama qué (sin resultados) y corre la herramienta en un hilo."""
+    """Revisa el permiso, registra quién llama qué (sin resultados) y corre la herramienta en un hilo."""
+    permiso = getattr(fn, "permiso", None)
 
     @functools.wraps(fn)
     async def envoltura(*args, **kwargs):
         token = get_access_token()
+        subject = token.subject if token else None
         email = (token.claims or {}).get("email") if token else None
-        logger.info("tool=%s usuario=%s args=%s", fn.__name__, email or (token.subject if token else "-"), kwargs)
+        logger.info("tool=%s usuario=%s args=%s", fn.__name__, email or subject or "-", kwargs)
+        await anyio.to_thread.run_sync(_exigir_permiso, permiso, subject)
         try:
             return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
-        except tools.ConsultaRechazada:
+        except (tools.ConsultaRechazada, tools_productos.ErrorShopify):
             raise
         except Exception:
             logger.exception("tool=%s falló", fn.__name__)
@@ -105,8 +129,16 @@ def _con_auditoria(fn):
     return envoltura
 
 
-for _herramienta in tools.HERRAMIENTAS:
-    mcp.tool(name=_herramienta.__name__, description=_herramienta.__doc__)(_con_auditoria(_herramienta))
+def _anotaciones(fn) -> ToolAnnotations:
+    if not getattr(fn, "permiso", None) or getattr(fn, "lectura", False):
+        return ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+    return ToolAnnotations(readOnlyHint=False, destructiveHint=bool(getattr(fn, "destructiva", False)),
+                           idempotentHint=False, openWorldHint=False)
+
+
+for _herramienta in [*tools.HERRAMIENTAS, *tools_productos.HERRAMIENTAS]:
+    mcp.tool(name=_herramienta.__name__, description=_herramienta.__doc__,
+             annotations=_anotaciones(_herramienta))(_con_auditoria(_herramienta))
 
 
 _CABECERAS_LOGIN = {

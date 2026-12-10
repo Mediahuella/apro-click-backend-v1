@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import uuid as uuid_mod
 
-from sqlalchemy import CheckConstraint, ForeignKey, String, Uuid
+from sqlalchemy import JSON, CheckConstraint, ForeignKey, String, Uuid
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database.base import Base, DictMixin, TimestampMixin
@@ -92,6 +93,12 @@ class User(Base, TimestampMixin, DictMixin):
     #: de empresas (`/pages/registro-empresas?from=...`) para atribuir el alta al vendedor.
     referral_code: Mapped[str | None] = mapped_column(
         String(32), unique=True, nullable=True
+    )
+    #: Permisos extra del conector MCP (``read_products``, ``write_products``).
+    #: Vacío = solo las herramientas de lectura generales.
+    #: El default de la BD lo pone la migración 036 (``'{}'``); JSON en SQLite para los tests.
+    mcp_permissions: Mapped[list[str]] = mapped_column(
+        ARRAY(String).with_variant(JSON(), "sqlite"), nullable=False, default=list
     )
 
     # relationships

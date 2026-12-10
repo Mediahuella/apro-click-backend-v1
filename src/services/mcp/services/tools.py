@@ -1,4 +1,5 @@
-"""Herramientas de solo lectura del conector MCP de Apro Click.
+"""Herramientas de lectura del conector MCP de Apro Click (las de productos y
+colecciones, con permisos por usuario, están en ``tools_productos.py``).
 
 Dos fuentes:
   - PostgreSQL de Apro Click vía ``MCP_DATABASE_URL``, que apunta al rol
@@ -363,6 +364,12 @@ def _credenciales_shopify() -> tuple[str, str]:
 def graphql(query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
     if not es_graphql_solo_lectura(query):
         raise ConsultaRechazada("Solo se permiten consultas (query); mutations y subscriptions están bloqueadas.")
+    return enviar_graphql(query, variables)
+
+
+def enviar_graphql(query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Envía la operación sin filtrar. Solo para las herramientas de escritura de
+    ``tools_productos.py``, que arman mutations fijas; nunca con texto del cliente."""
     shop, token = _credenciales_shopify()
     version = os.environ.get("SHOPIFY_API_VERSION", "2026-04")
     req = urllib.request.Request(
