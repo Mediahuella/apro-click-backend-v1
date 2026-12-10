@@ -587,6 +587,37 @@ def create_public_request(shop_domain: str, payload: dict[str, Any]) -> dict[str
         # descarta al cerrar la sesión y la cotización nunca se persiste.
         session.commit()
 
+    final_status = procesar_nueva_cotizacion(
+        quote_id,
+        company_name=company_name,
+        line_count=line_count,
+        admin_emails=admin_emails,
+        contact_name=contact_name,
+        contact_email=contact_email,
+        lines_summary=lines_summary,
+    )
+
+    return {"id": quote_id, "status": final_status, "lines": line_count}
+
+
+def procesar_nueva_cotizacion(
+    quote_id: str,
+    *,
+    company_name: str,
+    line_count: int,
+    admin_emails: list[str],
+    contact_name: str | None,
+    contact_email: str | None,
+    lines_summary: list[dict[str, Any]],
+) -> str:
+    """Auto-proceso de una cotización recién guardada (carrito o Vambee).
+
+    Avisa a SALES, la registra en APRO IA (folio + PDF), crea el Draft Order,
+    asigna el folio ``CO-`` y avisa al cliente. Abre sus propias sesiones: el
+    llamador ya debe haber hecho commit y cerrado la suya (pool de una
+    conexión). Devuelve el estado final (``COTIZADA`` o ``SOLICITADA`` si algo
+    falló y SALES debe seguir a mano).
+    """
     # Notificar a SALES siempre
     encolar_nueva_cotizacion(
         admin_emails=admin_emails,
@@ -650,7 +681,7 @@ def create_public_request(shop_domain: str, payload: dict[str, Any]) -> dict[str
                 lines=lines_summary,
             )
 
-    return {"id": quote_id, "status": final_status, "lines": line_count}
+    return final_status
 
 
 # ---------------------------------------------------------------------------

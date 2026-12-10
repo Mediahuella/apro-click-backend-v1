@@ -30,11 +30,13 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
     Text,
     Uuid,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -54,8 +56,8 @@ QUOTE_STATUSES = (
 
 #: Origen de la cotización: ``CARRITO`` (sitio web: bloque del carrito de la
 #: tienda), ``APRO_IA`` (creada directo en el DMS, webhook
-#: ``quotation.created``) o ``VAMBEE_IA`` (reservado para el webhook del chat
-#: de Vambee). Migración ``038``.
+#: ``quotation.created``) o ``VAMBEE_IA`` (webhook del chat de Vambee).
+#: Migración ``038``.
 QUOTE_SOURCES = ("CARRITO", "APRO_IA", "VAMBEE_IA")
 
 
@@ -71,6 +73,16 @@ class QuoteRequest(Base, TimestampMixin, DictMixin):
         CheckConstraint(
             "source IN ('CARRITO', 'APRO_IA', 'VAMBEE_IA')",
             name="ck_quote_requests_source",
+        ),
+        # Idempotencia de los webhooks externos: un reintento con el mismo
+        # ``external_id`` no duplica la cotización.
+        Index(
+            "uq_quote_requests_source_external_id",
+            "source",
+            "external_id",
+            unique=True,
+            postgresql_where=text("external_id IS NOT NULL"),
+            sqlite_where=text("external_id IS NOT NULL"),
         ),
     )
 
@@ -201,6 +213,9 @@ class QuoteRequest(Base, TimestampMixin, DictMixin):
         server_default="CARRITO",
         index=True,
     )
+    #: Id de la cotización en el sistema externo que la creó (hoy Vambee). Es
+    #: la llave con que ese sistema la edita; único por ``source``.
+    external_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     company = relationship("Company")
     lines = relationship(

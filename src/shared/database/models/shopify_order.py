@@ -155,6 +155,15 @@ class ShopifyOrder(Base, TimestampMixin, DictMixin):
             "(Shopify avisa al cliente). NULL = aún no está listo."
         ),
     )
+    source_tag: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+        doc=(
+            "Origen del pedido cuando viene de una integración externa "
+            "(``VAMBEE_IA``). Sale del atributo ``Origen`` que hereda del Draft "
+            "Order o de la cotización enlazada. NULL = tienda/panel."
+        ),
+    )
 
     company = relationship("Company", back_populates="shopify_orders")
     last_intervened_by_user = relationship(

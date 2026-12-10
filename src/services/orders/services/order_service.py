@@ -307,6 +307,58 @@ def _tag_pickup_order(
         )
 
 
+#: Pedidos de cotizaciones creadas por integraciones externas. El Draft Order
+#: ya nace con la etiqueta y el atributo ``Origen`` (``quotes``,
+#: ``draft_order_service.ORIGIN_*``) y el pedido los hereda; esto es el
+#: respaldo por si Shopify no copia la etiqueta.
+ORIGIN_ATTRIBUTE = "Origen"
+ORIGIN_BY_LABEL = {"vambee ia": "VAMBEE_IA"}
+ORIGIN_TAGS = {"VAMBEE_IA": "vambee-ia"}
+
+
+def _origin_from_order(order: dict[str, Any]) -> str | None:
+    """``VAMBEE_IA`` si el pedido trae el atributo ``Origen`` o la etiqueta."""
+    label = (_note_attributes(order).get(ORIGIN_ATTRIBUTE) or "").strip().lower()
+    if label in ORIGIN_BY_LABEL:
+        return ORIGIN_BY_LABEL[label]
+    tags = _order_tags(order)
+    for origin, tag in ORIGIN_TAGS.items():
+        if tag in tags:
+            return origin
+    return None
+
+
+def _tag_origin_order(
+    shop_domain: str, access_token: str, order: dict[str, Any], origin: str
+) -> None:
+    """Agrega la etiqueta de origen si falta (best-effort, sin bucle con ``orders/updated``)."""
+    tag = ORIGIN_TAGS.get(origin)
+    if not tag or tag in _order_tags(order):
+        return
+    order_gid = order.get("admin_graphql_api_id") or (
+        f"gid://shopify/Order/{_coerce_shopify_order_id(order['id'])}"
+    )
+    try:
+        data = graphql_call(
+            shop_domain, access_token, _TAGS_ADD, {"id": order_gid, "tags": [tag]}, timeout=5
+        )
+        errs = (data.get("tagsAdd") or {}).get("userErrors") or []
+        if errs:
+            logger.warning(
+                "No se pudo etiquetar el origen del pedido",
+                extra={"order_gid": order_gid, "tag": tag, "errors": errs},
+            )
+        else:
+            logger.info(
+                "Pedido etiquetado con su origen",
+                extra={"order_gid": order_gid, "tag": tag},
+            )
+    except Exception:  # noqa: BLE001 — etiqueta best-effort
+        logger.exception(
+            "Error etiquetando el origen del pedido", extra={"order_gid": order_gid}
+        )
+
+
 _ORDER_UPDATE_ATTRIBUTES = """
 mutation agregarFacturacion($input: OrderInput!) {
   orderUpdate(input: $input) {
@@ -610,8 +662,11 @@ def _close_quote_for_order(
     shopify_order_id: str,
     company_id: uuid.UUID | None,
     order: dict[str, Any],
-) -> None:
+) -> str | None:
     """Cierra (``ACEPTADA``) la ``QuoteRequest`` asociada al pedido recién creado.
+
+    Devuelve el ``source`` de la cotización enlazada (o ``None``), para marcar
+    el origen del pedido.
 
     Matchea por:
     1. ``order_gid`` ya persistido (camino ``draftOrderComplete`` / net terms).
@@ -641,15 +696,17 @@ def _close_quote_for_order(
                     )
                 )
         if quote is None:
-            return
+            return None
         quote.order_gid = order_gid
         if quote.status not in ("ACEPTADA",):
             quote.status = "ACEPTADA"
+        return getattr(quote, "source", None)
     except Exception:  # noqa: BLE001 — cierre best-effort
         logger.exception(
             "No se pudo cerrar la cotización asociada al pedido",
             extra={"shopify_order_id": shopify_order_id},
         )
+        return None
 
 
 def upsert_from_shopify_payload(
@@ -689,6 +746,8 @@ def upsert_from_shopify_payload(
     tag_with: tuple[str, str] | None = None
     billing: list[dict[str, str]] = []
     billing_with: tuple[str, str] | None = None
+    origin: str | None = None
+    origin_with: tuple[str, str] | None = None
     needs_billing = _needs_billing_attributes(order)
 
     with get_session() as session:
@@ -749,12 +808,19 @@ def upsert_from_shopify_payload(
         if billing and inst and (inst.shopify_access_token or "").strip():
             billing_with = (inst.shop_domain, inst.shopify_access_token.strip())
         # Cierre del ciclo de cotización (best-effort) si el pedido viene de un draft.
-        _close_quote_for_order(
+        quote_source = _close_quote_for_order(
             session,
             shopify_order_id=shopify_order_id,
             company_id=company_id,
             order=order,
         )
+        origin = _origin_from_order(order) or (
+            quote_source if quote_source in ORIGIN_TAGS else None
+        )
+        if origin:
+            row.source_tag = origin
+            if inst and (inst.shopify_access_token or "").strip():
+                origin_with = (inst.shop_domain, inst.shopify_access_token.strip())
         session.flush()
         out = row.to_dict()
         session.commit()
@@ -763,6 +829,8 @@ def upsert_from_shopify_payload(
         _tag_pickup_order(tag_with[0], tag_with[1], order, pickup_date)
     if billing and billing_with:
         _add_billing_attributes(billing_with[0], billing_with[1], order, billing)
+    if origin and origin_with:
+        _tag_origin_order(origin_with[0], origin_with[1], order, origin)
     return out
 
 
@@ -798,6 +866,7 @@ def list_orders_for_user(
     company_id: str | None,
     q_text: str | None = None,
     pickup_date: str | None = None,
+    source: str | None = None,
 ) -> list[dict[str, Any]]:
     """
     Lista pedidos visibles al usuario autenticado (token Cognito → usuario BD).
@@ -845,6 +914,8 @@ def list_orders_for_user(
                 except ValueError as e:
                     raise ValueError("pickup_date debe ser AAAA-MM-DD o 'any'") from e
                 q = q.where(ShopifyOrder.pickup_date == dia)
+        if source and source.strip():
+            q = q.where(ShopifyOrder.source_tag == source.strip().upper())
         q = q.order_by(
             desc(ShopifyOrder.shopify_updated_at), desc(ShopifyOrder.created_at)
         )

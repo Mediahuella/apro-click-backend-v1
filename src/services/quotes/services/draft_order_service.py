@@ -491,6 +491,25 @@ def _fetch_variant_weights(
         return {}
 
 
+#: Etiqueta de Shopify y valor del atributo ``Origen`` por origen de la
+#: cotización. Solo los orígenes externos se marcan: el carrito y APRO IA son
+#: el flujo normal. El pedido hereda tags y atributos del Draft Order; el
+#: webhook de pedidos de ``orders`` lo vuelve a revisar como respaldo.
+ORIGIN_ATTRIBUTE = "Origen"
+ORIGIN_TAGS: dict[str, str] = {"VAMBEE_IA": "vambee-ia"}
+ORIGIN_LABELS: dict[str, str] = {"VAMBEE_IA": "Vambee IA"}
+
+
+def origin_tags(quote: QuoteRequest) -> list[str]:
+    tag = ORIGIN_TAGS.get(getattr(quote, "source", None) or "")
+    return [tag] if tag else []
+
+
+def origin_attributes(quote: QuoteRequest) -> list[dict[str, str]]:
+    label = ORIGIN_LABELS.get(getattr(quote, "source", None) or "")
+    return [{"key": ORIGIN_ATTRIBUTE, "value": label}] if label else []
+
+
 def _build_draft_input(
     quote: QuoteRequest, location_gid: str, contact_gid: str,
 ) -> dict:
@@ -518,6 +537,9 @@ def _build_draft_input(
         },
         "lineItems": line_items,
     }
+    if origin_tags(quote):
+        draft_input["tags"] = origin_tags(quote)
+        draft_input["customAttributes"] = origin_attributes(quote)
     if isinstance(quote.order_applied_discount, dict) and quote.order_applied_discount:
         draft_input["appliedDiscount"] = quote.order_applied_discount
     if isinstance(quote.shipping_line, dict) and quote.shipping_line:
@@ -688,6 +710,10 @@ def _poner_atributos_facturacion(
     ``customAttributes`` del draft. Si la empresa no está en el CRM, no se toca.
     """
     atributos = atributos_pedido(session, quote.shopify_company_id or "")
+    if atributos:
+        # ``customAttributes`` reemplaza la lista completa del draft: sin esto
+        # el pedido perdería el atributo ``Origen`` de las cotizaciones externas.
+        atributos = [*atributos, *origin_attributes(quote)]
     if not atributos:
         logger.warning(
             "Pedido desde cotización sin datos de facturación: empresa no encontrada en el CRM",

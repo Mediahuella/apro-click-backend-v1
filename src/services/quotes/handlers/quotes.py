@@ -42,6 +42,7 @@
 """
 from __future__ import annotations
 
+import json
 import sys
 from html import escape
 from pathlib import Path
@@ -83,6 +84,7 @@ from services import quote_timeline_service  # noqa: E402
 from services import transfer_receipt_service  # noqa: E402
 from database.models.quote_request import QUOTE_SOURCES  # noqa: E402
 from database.models.quote_timeline import set_timeline_actor  # noqa: E402
+from services import vambee_service  # noqa: E402
 from utils.cognito_quote_access import (  # noqa: E402
     NEGOTIATE_ROLES,
     READ_ROLES,
@@ -95,6 +97,7 @@ from utils.quotes_api_key import (  # noqa: E402
     verify_pay_token,
     verify_pdf_token,
 )
+from utils.vambee_auth import require_vambee_webhook_key  # noqa: E402
 
 logger = Logger()
 tracer = Tracer()
@@ -389,6 +392,72 @@ def download_purchase_order():
     except purchase_order_service.PurchaseOrderNotFoundError as e:
         raise NotFoundError(str(e))
     return Response(status_code=302, headers={"Location": url}, body="")
+
+
+# ---------------------------------------------------------------------------
+# Webhook Vambee IA — crear/editar cotizaciones desde su chat (un solo POST)
+# Ver docs/Webhook Vambee IA.md
+# ---------------------------------------------------------------------------
+def _json_response(status_code: int, message: str, data: dict | None = None) -> Response:
+    payload: dict = {"statusCode": status_code, "message": message}
+    if data is not None:
+        payload["data"] = data
+    return Response(
+        status_code=status_code,
+        content_type="application/json",
+        body=json.dumps(payload, default=str, ensure_ascii=False),
+    )
+
+
+def _log_vambee_rechazado(motivo: str, status_code: int, error: Exception) -> None:
+    """Rastro de un webhook de Vambee rechazado (sin el body: trae datos del cliente)."""
+    body: dict = {}
+    try:
+        raw = app.current_event.json_body
+        if isinstance(raw, dict):
+            body = raw
+    except Exception:  # noqa: BLE001 — body no-JSON: igual queremos el log
+        pass
+    logger.warning(
+        "Webhook Vambee rechazado",
+        extra={
+            "motivo": motivo,
+            "status_code": status_code,
+            "error": str(error),
+            "tiene_api_key": bool(_get_header_value("x-api-key")),
+            "event": body.get("event"),
+            "external_id": body.get("external_id"),
+            "customer_id": body.get("customer_id"),
+        },
+    )
+
+
+@app.post("/api/v1/quotes/webhooks/vambee")
+@tracer.capture_method
+def vambee_webhook():
+    try:
+        require_vambee_webhook_key(_headers_dict())
+    except PermissionError as e:
+        _log_vambee_rechazado("api_key", 401, e)
+        return _json_response(401, str(e))
+    try:
+        body = app.current_event.json_body
+    except Exception:  # noqa: BLE001 — JSON mal formado
+        body = None
+    if not isinstance(body, dict):
+        return _json_response(400, "Body inválido: se espera un objeto JSON")
+    try:
+        status_code, data = vambee_service.handle_vambee_webhook(body)
+        return _json_response(status_code, "OK", data)
+    except PermissionError as e:
+        _log_vambee_rechazado("sesion", 401, e)
+        return _json_response(401, str(e))
+    except vambee_service.VambeeError as e:
+        _log_vambee_rechazado("negocio", e.status, e)
+        return _json_response(e.status, e.message, e.data)
+    except Exception:
+        logger.exception("Error procesando webhook Vambee")
+        return _json_response(500, "Error procesando webhook Vambee")
 
 
 # ---------------------------------------------------------------------------

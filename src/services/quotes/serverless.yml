@@ -64,6 +64,12 @@ provider:
     # Clave que APRO IA envía en el header x-api-key de su webhook de eventos
     # (quotation.created/updated/approved/rejected). Distinta de QUOTES_PUBLIC_API_KEY.
     APRO_IA_WEBHOOK_API_KEY: ${env:APRO_IA_WEBHOOK_API_KEY, ''}
+    # Webhook de Vambee IA (crear/editar cotizaciones desde su chat). Sin la
+    # clave el webhook rechaza todo (desplegado pero apagado).
+    VAMBEE_WEBHOOK_API_KEY: ${env:VAMBEE_WEBHOOK_API_KEY, ''}
+    # Secreto de la firma de sesión del app embed apro-click.vambee-session.
+    # Con valor, la firma es obligatoria; vacío, se acepta el customer_id sin firmar.
+    VAMBEE_SESSION_SECRET: ${env:VAMBEE_SESSION_SECRET, ''}
     # Vendedor por defecto para crear cotizaciones en APRO IA cuando la empresa no tiene
     # vendedor asignado (referred_by_user_id vacío). Debe ser un email registrado en APRO IA DMS.
     APRO_IA_DEFAULT_SELLER_EMAIL: ${env:APRO_IA_DEFAULT_SELLER_EMAIL, ''}
@@ -148,6 +154,10 @@ functions:
           method: post
       - httpApi:
           path: /api/v1/quotes/webhooks/apro-ia/transferencias
+          method: post
+      # Webhook de Vambee IA: crea (quote.created) o edita (quote.updated).
+      - httpApi:
+          path: /api/v1/quotes/webhooks/vambee
           method: post
       # Pagos con crédito: mismo payload y mismo ciclo que transferencias,
       # cambia solo el tag del pedido en Shopify. APRO IA emite los dos
