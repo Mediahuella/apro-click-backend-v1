@@ -346,6 +346,7 @@ def test_created_con_empresa_crea_cotizacion_y_draft_order(
         assert created is not None
         assert created.company_id == uuid_mod.UUID(existing_company)
         assert created.apro_ia_folio == "CO-076038"
+        assert created.source == "APRO_IA"
         assert created.folio == "CO-076038"
         assert created.status == "COTIZADA"  # el draft se creó sin errores
         assert created.draft_order_gid == "gid://shopify/DraftOrder/1"

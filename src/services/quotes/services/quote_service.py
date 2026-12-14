@@ -45,6 +45,7 @@ from database.engine import get_session  # noqa: E402
 from database.models.client import Client  # noqa: E402
 from database.models.company import Company  # noqa: E402
 from database.models.quote_request import (  # noqa: E402
+    QUOTE_SOURCES,
     QuoteRequest,
     QuoteRequestLine,
 )
@@ -649,10 +650,14 @@ def list_quotes(
     shopify_company_id: str | None = None,
     status: str | None = None,
     q: str | None = None,
+    source: str | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> dict[str, Any]:
     term = _normalize_term(q or "")
+    source = (source or "").strip().upper() or None
+    if source and source not in QUOTE_SOURCES:
+        raise ValueError(f"source inválido: {source}")
     with get_session() as session:
         # ``company`` se eager-loadea porque ``to_dict()`` expone
         # ``company_name``; sin esto sería una consulta extra por fila.
@@ -662,6 +667,8 @@ def list_quotes(
         stmt = _scope_filter(stmt, user=user, shopify_company_id=shopify_company_id)
         if status:
             stmt = stmt.where(QuoteRequest.status == status)
+        if source:
+            stmt = stmt.where(QuoteRequest.source == source)
         if term:
             stmt = _search_filter(stmt, term)
         count_stmt = _scope_filter(
@@ -671,6 +678,8 @@ def list_quotes(
         )
         if status:
             count_stmt = count_stmt.where(QuoteRequest.status == status)
+        if source:
+            count_stmt = count_stmt.where(QuoteRequest.source == source)
         if term:
             count_stmt = _search_filter(count_stmt, term)
         total = session.scalar(count_stmt) or 0
@@ -920,6 +929,7 @@ def _create_quote_from_apro_ia_payload(
         apro_ia_status=status or None,
         folio=_unique_own_folio(session, folio, apro_ia_id) if folio else None,
         shipping_line=_shipping_from_apro_ia(products),
+        source="APRO_IA",
     )
     line_no = 1
     for p in products:

@@ -52,6 +52,12 @@ QUOTE_STATUSES = (
     "PAGO_RECHAZADO",
 )
 
+#: Origen de la cotización: ``CARRITO`` (sitio web: bloque del carrito de la
+#: tienda), ``APRO_IA`` (creada directo en el DMS, webhook
+#: ``quotation.created``) o ``VAMBEE_IA`` (reservado para el webhook del chat
+#: de Vambee). Migración ``038``.
+QUOTE_SOURCES = ("CARRITO", "APRO_IA", "VAMBEE_IA")
+
 
 class QuoteRequest(Base, TimestampMixin, DictMixin):
     __tablename__ = "quote_requests"
@@ -61,6 +67,10 @@ class QuoteRequest(Base, TimestampMixin, DictMixin):
             "'ACEPTADA', 'RECHAZADA', 'EXPIRADA', 'ANULADA', "
             "'PAGO_RECHAZADO')",
             name="ck_quote_requests_status",
+        ),
+        CheckConstraint(
+            "source IN ('CARRITO', 'APRO_IA', 'VAMBEE_IA')",
+            name="ck_quote_requests_source",
         ),
     )
 
@@ -182,6 +192,15 @@ class QuoteRequest(Base, TimestampMixin, DictMixin):
     #: a posteriori. ``NULL`` en las filas previas a la migración ``029``, que
     #: por definición son transferencias.
     payment_method: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: Origen de la cotización (``QUOTE_SOURCES``): distingue las que pidió el
+    #: cliente en el sitio web de las que llegaron directo desde APRO IA.
+    source: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="CARRITO",
+        server_default="CARRITO",
+        index=True,
+    )
 
     company = relationship("Company")
     lines = relationship(
