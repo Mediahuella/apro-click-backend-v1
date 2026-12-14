@@ -23,6 +23,7 @@ from sqlalchemy import select
 
 from database.engine import get_session  # noqa: E402
 from database.models.quote_request import QuoteRequest  # noqa: E402
+from database.models.shopify_order import ShopifyOrder  # noqa: E402
 from database.models.quote_timeline import (  # noqa: E402
     COMMENT_MAX_LENGTH,
     QuoteTimelineEntry,
@@ -84,8 +85,20 @@ def _derivada(
     }
 
 
+#: Hitos del pedido; si una cotización que ya es pedido no tiene ninguno
+#: registrado (se convirtió antes de que existieran), se muestra su estado actual.
+_HITOS_PEDIDO = {
+    "order_linked",
+    "order_payment_changed",
+    "order_fulfillment_changed",
+    "order_ready_for_pickup",
+}
+
+
 def _hitos_derivados(
-    quote: QuoteRequest, registradas: list[QuoteTimelineEntry]
+    quote: QuoteRequest,
+    registradas: list[QuoteTimelineEntry],
+    pedido: ShopifyOrder | None = None,
 ) -> list[dict[str, Any]]:
     out = [
         _derivada(
@@ -110,6 +123,28 @@ def _hitos_derivados(
                 {"payment_method": quote.payment_method},
             )
         )
+    hay_hitos_pedido = any(e.event_type in _HITOS_PEDIDO for e in registradas)
+    if quote.order_gid and not hay_hitos_pedido:
+        metadata: dict[str, Any] = {
+            "order_name": None,
+            "financial_status": None,
+            "fulfillment_status": None,
+            "is_pickup": False,
+            "pickup_ready_at": None,
+        }
+        cuando = quote.updated_at
+        if pedido is not None:
+            metadata.update(
+                order_name=pedido.order_name or None,
+                financial_status=pedido.financial_status,
+                fulfillment_status=pedido.fulfillment_status,
+                is_pickup=pedido.pickup_date is not None,
+                pickup_ready_at=(
+                    pedido.pickup_ready_at.isoformat() if pedido.pickup_ready_at else None
+                ),
+            )
+            cuando = pedido.created_at or cuando
+        out.append(_derivada(quote, "order_snapshot", cuando, metadata))
     return out
 
 
@@ -127,7 +162,14 @@ def list_timeline(quote_id: str, *, user: dict[str, Any]) -> dict[str, Any]:
                 .order_by(QuoteTimelineEntry.created_at, QuoteTimelineEntry.id)
             ).all()
         )
-        items = _hitos_derivados(quote, registradas) + [
+        pedido = None
+        if quote.order_gid:
+            pedido = session.scalar(
+                select(ShopifyOrder).where(
+                    ShopifyOrder.shopify_order_id == quote.order_gid.rsplit("/", 1)[-1]
+                )
+            )
+        items = _hitos_derivados(quote, registradas, pedido) + [
             _serializar(e, user_id) for e in registradas
         ]
     items.sort(key=lambda i: i["created_at"])

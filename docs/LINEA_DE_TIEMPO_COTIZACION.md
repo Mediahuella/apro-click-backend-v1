@@ -20,10 +20,16 @@ Tabla `quote_timeline_entries` (migración `037`). Servicio `quotes`.
 | `draft_order_changed` | cambio de `draft_order_gid` (`to: null` = draft quitado) | `{from, to}` |
 | `order_linked` | `order_gid` pasa a tener valor | `{from, to}` |
 | `client_comment_sent` | `POST .../comment/send` (se guarda al enviar, con autor) | `{to, message}` |
+| `order_linked` (detalle) | además de `{from, to}` trae `order_name` y, si el pedido ya existía al enlazarlo, `financial_status` | |
+| `order_payment_changed` | cambio de `shopify_orders.financial_status` del pedido de la cotización (webhooks `orders/*`) | `{order_name, is_pickup, from, to}` |
+| `order_fulfillment_changed` | cambio de `shopify_orders.fulfillment_status` (`fulfilled` = despachado o retirado) | `{order_name, is_pickup, from, to}` |
+| `order_ready_for_pickup` | `shopify_orders.pickup_ready_at` pasa a tener valor («Listo para retiro») | `{order_name, is_pickup}` |
+| `order_snapshot` | derivado: cotización que ya era pedido sin ningún hito de pedido registrado; estado actual del pedido | `{order_name, financial_status, fulfillment_status, is_pickup, pickup_ready_at}` |
 | `payment_confirmed` | derivado de `transfer_paid_at`, solo si no hay un `payment_status_changed` registrado (cotizaciones anteriores a la `037`) | `{payment_method}` |
 
 Implementación: listener `before_flush` en `src/shared/database/models/quote_timeline.py`
-(`TRACKED_COLUMNS`). Las columnas seguidas tienen `active_history=True` para conocer
+(`TRACKED_COLUMNS` sobre `QuoteRequest`, `ORDER_TRACKED_COLUMNS` sobre `ShopifyOrder`; el
+pedido se asocia a la cotización por `order_gid`, primero en la sesión y si no en la BD). Las columnas seguidas tienen `active_history=True` para conocer
 el valor anterior. El autor del hito es el usuario del panel que hizo la acción
 (`set_timeline_actor`, que llama `_require_negotiator`); los que vienen de webhooks o
 jobs quedan sin autor. Agregar una columna seguida = sumarla a `TRACKED_COLUMNS`,
@@ -98,3 +104,12 @@ contacto de la empresa (`_attach_contact`). Lleva el autor, el texto y, si la
 cotización ya tiene PDF, el botón al PDF con link firmado. **No** modifica
 `quote.comment` ni el PDF (eso sigue siendo «Actualizar cotización»). Cada envío deja
 el hito `client_comment_sent`.
+
+## Estado del pedido en el listado y el detalle
+
+`order` del listado/detalle trae además `fulfillment_status`, `is_pickup` y
+`pickup_ready_at` (de `shopify_orders`). El panel (`quoteStatusDisplay` en
+`lib/utils/quote-status.ts`) muestra en el chip de estado el estado del pedido cuando
+la cotización ya lo es: «Pedido por pagar», «Pedido pagado», «Listo para retiro»,
+«Despacho parcial», «Pedido despachado»/«Pedido retirado», «Pedido reembolsado» o
+«Pedido anulado». «Pago rechazado» (APRO IA) tiene prioridad.

@@ -227,3 +227,98 @@ def test_enviar_comentario_sin_correo_de_contacto_falla(db, monkeypatch):
         )
     assert enviados == []
     assert _eventos(get_session, quote_id) == []
+
+
+def _pedido(shopify_order_id="5550001", **kw):
+    from database.models.shopify_order import ShopifyOrder
+
+    return ShopifyOrder(
+        shopify_order_id=shopify_order_id,
+        shop_domain="aproclick.myshopify.com",
+        order_name="#1234",
+        internal_status="PENDING",
+        **kw,
+    )
+
+
+def test_pedido_nuevo_enlazado_registra_pedido_y_pago(db):
+    get_session, quote_id = db
+    with get_session() as session:
+        quote = session.get(QuoteRequest, uuid_mod.UUID(quote_id))
+        session.add(_pedido(financial_status="pending"))
+        quote.order_gid = "gid://shopify/Order/5550001"
+        quote.status = "ACEPTADA"
+        session.commit()
+
+    eventos = {e.event_type: e for e in _eventos(get_session, quote_id)}
+    assert eventos["order_linked"].metadata_["order_name"] == "#1234"
+    # El pago ya queda como hito propio: no se repite en order_linked.
+    assert "financial_status" not in eventos["order_linked"].metadata_
+    assert eventos["order_payment_changed"].metadata_["to"] == "pending"
+
+
+def test_cambios_del_pedido_quedan_en_la_cotizacion(db):
+    get_session, quote_id = db
+    with get_session() as session:
+        session.add(_pedido(financial_status="pending", pickup_date=None))
+        session.commit()
+        quote = session.get(QuoteRequest, uuid_mod.UUID(quote_id))
+        quote.order_gid = "gid://shopify/Order/5550001"
+        session.commit()
+
+    from database.models.shopify_order import ShopifyOrder
+    from datetime import datetime, timezone
+
+    with get_session() as session:
+        pedido = session.scalar(select(ShopifyOrder))
+        pedido.financial_status = "paid"
+        pedido.pickup_ready_at = datetime.now(timezone.utc)
+        session.commit()
+        pedido.fulfillment_status = "fulfilled"
+        session.commit()
+
+    eventos = {e.event_type: e for e in _eventos(get_session, quote_id)}
+    # Se enlazó con el pedido ya existente: el estado de pago viaja en order_linked.
+    assert eventos["order_linked"].metadata_["financial_status"] == "pending"
+    assert eventos["order_payment_changed"].metadata_ == {
+        "order_name": "#1234",
+        "is_pickup": False,
+        "from": "pending",
+        "to": "paid",
+    }
+    assert "order_ready_for_pickup" in eventos
+    assert eventos["order_fulfillment_changed"].metadata_["to"] == "fulfilled"
+
+
+def test_pedido_sin_cotizacion_no_registra_nada(db):
+    get_session, _ = db
+    with get_session() as session:
+        session.add(_pedido(shopify_order_id="999", financial_status="paid"))
+        session.commit()
+        assert session.scalars(select(QuoteTimelineEntry)).all() == []
+
+
+def test_cotizacion_antigua_con_pedido_muestra_su_estado_actual(db):
+    get_session, quote_id = db
+    with get_session() as session:
+        session.add(_pedido(financial_status="paid", fulfillment_status="fulfilled"))
+        session.commit()
+        # Enlace hecho "antes" de la línea de tiempo: sin hitos registrados.
+        session.query(QuoteTimelineEntry).delete()
+        session.commit()
+    with get_session() as session:
+        from sqlalchemy import update
+
+        session.execute(
+            update(QuoteRequest)
+            .where(QuoteRequest.id == uuid_mod.UUID(quote_id))
+            .values(order_gid="gid://shopify/Order/5550001")
+        )
+        session.commit()
+
+    items = quote_timeline_service.list_timeline(quote_id, user=AUTOR)["items"]
+    (foto,) = [i for i in items if i["event_type"] == "order_snapshot"]
+    assert foto["derived"] is True
+    assert foto["metadata"]["order_name"] == "#1234"
+    assert foto["metadata"]["financial_status"] == "paid"
+    assert foto["metadata"]["fulfillment_status"] == "fulfilled"

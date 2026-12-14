@@ -78,9 +78,14 @@ class ShopifyOrder(Base, TimestampMixin, DictMixin):
         String(64), nullable=False, default=""
     )
     email: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    financial_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: ``active_history`` en ``financial_status``/``fulfillment_status``/
+    #: ``pickup_ready_at``: alimentan la línea de tiempo de la cotización
+    #: (``quote_timeline.ORDER_TRACKED_COLUMNS``).
+    financial_status: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, active_history=True
+    )
     fulfillment_status: Mapped[str | None] = mapped_column(
-        String(64), nullable=True
+        String(64), nullable=True, active_history=True
     )
     currency: Mapped[str | None] = mapped_column(String(8), nullable=True)
     subtotal_price: Mapped[Decimal | None] = mapped_column(
@@ -144,6 +149,7 @@ class ShopifyOrder(Base, TimestampMixin, DictMixin):
     pickup_ready_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
+        active_history=True,
         doc=(
             "Cuándo se marcó «listo para retiro» desde el panel "
             "(Shopify avisa al cliente). NULL = aún no está listo."

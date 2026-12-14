@@ -203,6 +203,10 @@ def test_listado_detecta_cotizacion_pagada_en_shopify(crear_quote, monkeypatch):
         "name": "#1050",
         "financial_status": "paid",
         "payment_state": "PAGADA",
+        # Sin fila en shopify_orders todavía: sin datos de despacho.
+        "fulfillment_status": None,
+        "is_pickup": False,
+        "pickup_ready_at": None,
     }
     assert "pay_url" in datos[abierta]
     assert "order" not in datos[abierta]

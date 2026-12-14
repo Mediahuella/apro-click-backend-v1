@@ -235,9 +235,17 @@ def _attach_order(
     }
     for order_id, d in ids.items():
         fila = filas.get(order_id)
+        fulfillment = None
+        is_pickup = False
+        pickup_ready_at = None
         if fila is not None:
             name = fila.order_name or None
             financial = (fila.financial_status or "").lower() or None
+            fulfillment = (fila.fulfillment_status or "").lower() or None
+            is_pickup = fila.pickup_date is not None
+            pickup_ready_at = (
+                fila.pickup_ready_at.isoformat() if fila.pickup_ready_at else None
+            )
         else:
             remoto = desde_shopify.get(d["order_gid"]) or {}
             name = remoto.get("name")
@@ -247,6 +255,10 @@ def _attach_order(
             "name": name,
             "financial_status": financial,
             "payment_state": _PAYMENT_STATES.get(financial or "", (financial or "").upper() or None),
+            # Despacho/retiro, para que el panel refleje el estado del pedido.
+            "fulfillment_status": fulfillment,
+            "is_pickup": is_pickup,
+            "pickup_ready_at": pickup_ready_at,
         }
 
 
