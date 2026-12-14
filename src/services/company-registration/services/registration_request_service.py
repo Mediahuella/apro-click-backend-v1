@@ -52,11 +52,11 @@ from utils.shipping_payload import (  # noqa: E402
     merge_body_shipping_into_payload,
     shipping_for_shopify_b2b,
 )
+from utils.mensajes_error_shopify import mensaje_error_aprobacion  # noqa: E402
 from utils.shopify_customers import (  # noqa: E402
     ShopifyAPIError,
     add_locations_to_catalog,
     ensure_shopify_b2b_company,
-    es_error_customer_ya_asociado,
     format_shopify_api_error_detail,
     resolve_shop_and_token,
     set_company_credit_metafield,
@@ -741,7 +741,11 @@ class RegistrationRequestService:
                 shop_domain.strip() if isinstance(shop_domain, str) else None
             )
         except LookupError as e:
-            raise ValueError(str(e)) from e
+            logger.error("Sin instalación de Shopify aprobando %s: %s", request_id, e)
+            raise ValueError(
+                "La aplicación no tiene una conexión activa con la tienda de Shopify, "
+                "así que no se pudo crear la empresa. Avisa al equipo técnico."
+            ) from e
 
         try:
             shopify_b2b = ensure_shopify_b2b_company(
@@ -767,19 +771,13 @@ class RegistrationRequestService:
                 company_name,
                 detail,
             )
-            if es_error_customer_ya_asociado(e):
-                raise ValueError(
-                    f"El contacto '{contact_email}' ya está asociado a otra empresa B2B "
-                    "en Shopify. Un cliente solo puede ser contacto de una empresa: "
-                    "usá un email distinto para el contacto de esta empresa, o quitá "
-                    "el contacto de la empresa anterior en Shopify antes de aprobar."
-                ) from e
             raise ValueError(
-                "No se pudo completar la empresa B2B en Shopify. "
-                f"Detalle: {detail}. "
-                "Si el mensaje no aclara el fallo: tienda Shopify Plus (B2B), app con scopes "
-                "read/write_companies y read/write_customers, y OAuth del servicio shopify con "
-                "token vigente en shopify_app_installations."
+                mensaje_error_aprobacion(
+                    e,
+                    company_name=company_name,
+                    contact_email=contact_email,
+                    contact_phone=contact_phone,
+                )
             ) from e
 
         with get_session() as session:
@@ -791,7 +789,10 @@ class RegistrationRequestService:
                 .with_for_update()
             ).scalar_one_or_none()
             if not req2 or req2.status != "PENDING":
-                raise ValueError("La solicitud cambió de estado; reintente")
+                raise ValueError(
+                    "Otra persona aprobó o rechazó esta solicitud mientras la aprobabas. "
+                    "Recarga la lista para ver su estado actual."
+                )
 
             merged = canonical_shipping_payload(payload)
             billing_rut = (payload.get("rut") or "").strip() or None
