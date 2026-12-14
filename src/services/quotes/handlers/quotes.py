@@ -15,6 +15,8 @@
   ``PATCH .../comments/{comment_id}`` — línea de tiempo interna (comentarios +
   hitos). Lectura para los roles del panel, escritura SALES/ADMIN/SUPERADMIN;
   un comentario solo lo edita su autor y no se borra. Mismo alcance por empresa.
+- ``POST /api/v1/quotes/{id}/comment/send`` — envía por correo al cliente el
+  comentario para el cliente (``{message}``); queda como hito en la línea de tiempo.
 - ``POST /api/v1/quotes/webhooks/apro-ia`` — webhook del DMS externo APRO IA
   (header ``x-api-key``); sincroniza ``apro_ia_status`` y avisa a SALES en
   aprobación/rechazo. Ver ``docs/Webhook eventos.md``.
@@ -585,6 +587,27 @@ def create_comment(quote_id: str):
     except Exception:
         logger.exception("Error guardando el comentario de la cotización")
         raise InternalServerError("Error guardando el comentario de la cotización")
+
+
+@app.post("/api/v1/quotes/<quote_id>/comment/send")
+@tracer.capture_method
+def send_client_comment(quote_id: str):
+    try:
+        user = _require_negotiator()
+        _ensure_quote_in_scope(quote_id, user)
+        data = quote_timeline_service.send_client_comment(
+            quote_id, app.current_event.json_body, user=user
+        )
+        return {"statusCode": 200, "message": "OK", "data": data}
+    except LookupError as e:
+        raise NotFoundError(str(e))
+    except ValueError as e:
+        raise BadRequestError(str(e))
+    except (UnauthorizedError, ForbiddenError, NotFoundError):
+        raise
+    except Exception:
+        logger.exception("Error enviando el comentario al cliente")
+        raise InternalServerError("Error enviando el comentario al cliente")
 
 
 @app.patch("/api/v1/quotes/<quote_id>/comments/<comment_id>")

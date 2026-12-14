@@ -28,6 +28,8 @@ from database.models.quote_timeline import (  # noqa: E402
     QuoteTimelineEntry,
     user_display_name,
 )
+from notifications.sqs_publisher import encolar_comentario_cotizacion  # noqa: E402
+from services import quote_service  # noqa: E402
 
 
 def _uuid(valor: str, mensaje: str) -> uuid.UUID:
@@ -37,10 +39,10 @@ def _uuid(valor: str, mensaje: str) -> uuid.UUID:
         raise LookupError(mensaje) from e
 
 
-def _texto_comentario(body: Any) -> str:
+def _texto_comentario(body: Any, campo: str = "body") -> str:
     if not isinstance(body, dict):
         raise ValueError("El cuerpo debe ser un objeto JSON")
-    texto = body.get("body")
+    texto = body.get(campo)
     if not isinstance(texto, str) or not texto.strip():
         raise ValueError("El comentario no puede estar vacío")
     texto = texto.strip()
@@ -172,3 +174,65 @@ def edit_comment(
             session.commit()
             session.refresh(entry)
         return _serializar(entry, str(user["id"]))
+
+
+def send_client_comment(
+    quote_id: str, body: Any, *, user: dict[str, Any]
+) -> dict[str, Any]:
+    """Envía por correo al cliente el comentario (``{message}``) de la cotización.
+
+    No modifica ``quote.comment`` ni el PDF: manda el texto tal cual lo tiene
+    el panel. Destinatario: quien pidió la cotización o, si no hay (creada
+    desde APRO IA), el contacto de la empresa (``_attach_contact``). Cada envío
+    queda como hito ``client_comment_sent`` con destinatario y texto.
+    """
+    mensaje = _texto_comentario(body, "message")
+    qid = _uuid(quote_id, "Cotización no encontrada")
+    autor = user_display_name(user)
+    with get_session() as session:
+        quote = session.get(QuoteRequest, qid)
+        if not quote:
+            raise LookupError("Cotización no encontrada")
+        data = {
+            "company_id": str(quote.company_id) if quote.company_id else None,
+            "requested_by_email": quote.requested_by_email,
+            "requested_by_customer_id": quote.requested_by_customer_id,
+        }
+        quote_service._attach_contact(session, [data])
+        contacto = data.get("contact") or {}
+        email = (quote.requested_by_email or contacto.get("email") or "").strip()
+        if not email:
+            raise ValueError("La cotización no tiene un correo de contacto del cliente")
+        nombre = (
+            quote.requested_by_name if quote.requested_by_email else contacto.get("name")
+        )
+        empresa = (
+            (quote.company.name if quote.company else None)
+            or quote.requested_by_name
+            or ""
+        )
+        folio = quote.folio
+        tiene_pdf = bool(quote.pdf_s3_key)
+        entry = QuoteTimelineEntry(
+            quote_request_id=qid,
+            kind="EVENT",
+            event_type="client_comment_sent",
+            metadata_={"to": email, "message": mensaje},
+            author_user_id=uuid.UUID(str(user["id"])),
+            author_name=autor,
+        )
+        session.add(entry)
+        session.commit()
+        session.refresh(entry)
+        resultado = _serializar(entry, str(user["id"]))
+
+    encolar_comentario_cotizacion(
+        contact_email=email,
+        contact_name=nombre,
+        company_name=empresa,
+        folio=folio,
+        message=mensaje,
+        author_name=autor,
+        pdf_url=quote_service.pdf_email_url(quote_id) if tiene_pdf else None,
+    )
+    return {"sent_to": email, "entry": resultado}

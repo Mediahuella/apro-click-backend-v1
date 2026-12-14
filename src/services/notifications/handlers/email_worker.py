@@ -36,6 +36,7 @@ from notifications.ses_email import (  # noqa: E402
     notify_approval,
     notify_confirmacion_solicitud,
     notify_cotizacion_apro_ia_estado,
+    notify_comentario_cotizacion,
     notify_cotizacion_lista,
     notify_new_request,
     notify_nueva_cotizacion,
@@ -90,6 +91,15 @@ _HANDLERS: dict[str, Any] = {
         folio=p["folio"],
         pdf_url=p["pdf_url"],
         total=p.get("total"),
+    ),
+    "comentario_cotizacion": lambda p: notify_comentario_cotizacion(
+        contact_email=p["contact_email"],
+        contact_name=p.get("contact_name"),
+        company_name=p["company_name"],
+        folio=p.get("folio"),
+        message=p["message"],
+        author_name=p.get("author_name"),
+        pdf_url=p.get("pdf_url"),
     ),
     "cotizacion_apro_ia_estado": lambda p: notify_cotizacion_apro_ia_estado(
         admin_emails=p["admin_emails"],

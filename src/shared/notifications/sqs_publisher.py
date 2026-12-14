@@ -161,6 +161,30 @@ def encolar_cotizacion_lista(
     )
 
 
+def encolar_comentario_cotizacion(
+    contact_email: str,
+    contact_name: str | None,
+    company_name: str,
+    folio: str | None,
+    message: str,
+    author_name: str | None = None,
+    pdf_url: str | None = None,
+) -> None:
+    """Encola el comentario para el cliente que SALES envía desde el panel."""
+    _encolar(
+        "comentario_cotizacion",
+        {
+            "contact_email": contact_email,
+            "contact_name": contact_name,
+            "company_name": company_name,
+            "folio": folio,
+            "message": message,
+            "author_name": author_name,
+            "pdf_url": pdf_url,
+        },
+    )
+
+
 def encolar_cotizacion_apro_ia_estado(
     admin_emails: list[str],
     company_name: str,

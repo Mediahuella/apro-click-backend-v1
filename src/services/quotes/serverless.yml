@@ -162,6 +162,9 @@ functions:
           path: /api/v1/quotes/{quote_id}/comments/{comment_id}
           method: patch
       - httpApi:
+          path: /api/v1/quotes/{quote_id}/comment/send
+          method: post
+      - httpApi:
           path: /api/v1/quotes/{quote_id}
           method: get
       - httpApi:

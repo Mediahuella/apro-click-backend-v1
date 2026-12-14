@@ -175,3 +175,55 @@ def test_validaciones_del_comentario(db):
         quote_timeline_service.edit_comment(
             quote_id, str(uuid_mod.uuid4()), {"body": "hola"}, user=AUTOR
         )
+
+
+def test_enviar_comentario_al_cliente_encola_correo_y_deja_hito(db, monkeypatch):
+    get_session, quote_id = db
+    with get_session() as session:
+        quote = session.get(QuoteRequest, uuid_mod.UUID(quote_id))
+        quote.requested_by_email = "cliente@example.com"
+        quote.folio = "AC-000312"
+        session.commit()
+    enviados: list[dict] = []
+    monkeypatch.setattr(
+        quote_timeline_service,
+        "encolar_comentario_cotizacion",
+        lambda **kw: enviados.append(kw),
+    )
+
+    res = quote_timeline_service.send_client_comment(
+        quote_id, {"message": " Stock confirmado para el viernes "}, user=AUTOR
+    )
+
+    assert res["sent_to"] == "cliente@example.com"
+    (correo,) = enviados
+    assert correo["message"] == "Stock confirmado para el viernes"
+    assert correo["author_name"] == "Bryan Ramírez"
+    assert correo["folio"] == "AC-000312"
+    assert correo["pdf_url"] is None  # sin PDF generado, sin botón
+    (hito,) = _eventos(get_session, quote_id)
+    assert hito.event_type == "client_comment_sent"
+    assert hito.metadata_ == {
+        "to": "cliente@example.com",
+        "message": "Stock confirmado para el viernes",
+    }
+
+
+def test_enviar_comentario_sin_correo_de_contacto_falla(db, monkeypatch):
+    get_session, quote_id = db
+    enviados: list[dict] = []
+    monkeypatch.setattr(
+        quote_timeline_service,
+        "encolar_comentario_cotizacion",
+        lambda **kw: enviados.append(kw),
+    )
+    with pytest.raises(ValueError):
+        quote_timeline_service.send_client_comment(
+            quote_id, {"message": "hola"}, user=AUTOR
+        )
+    with pytest.raises(ValueError):
+        quote_timeline_service.send_client_comment(
+            quote_id, {"message": "  "}, user=AUTOR
+        )
+    assert enviados == []
+    assert _eventos(get_session, quote_id) == []

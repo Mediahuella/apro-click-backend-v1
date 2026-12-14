@@ -800,6 +800,50 @@ def notify_cotizacion_lista(
     _enviar([contact_email], asunto, html)
 
 
+def notify_comentario_cotizacion(
+    contact_email: str,
+    contact_name: str | None,
+    company_name: str,
+    folio: str | None,
+    message: str,
+    author_name: str | None = None,
+    pdf_url: str | None = None,
+) -> None:
+    """Envía al cliente el comentario que el equipo escribió en su cotización."""
+    if not contact_email or not (message or "").strip():
+        return
+    ref = f"cotización {folio}" if folio else "cotización"
+    asunto = f"Comentario sobre tu {ref}"
+    texto = "<br>".join(escape(linea) for linea in message.strip().splitlines())
+    autor = (author_name or "").strip()
+    contenido = (
+        _antetitulo(f"Cotización {folio}" if folio else "Tu cotización")
+        + _titulo("Tenemos un comentario", "sobre tu cotización")
+        + _saludo(contact_name)
+        + _p(
+            f"{_b(autor) if autor else 'El equipo de Apro Click'} dejó este comentario "
+            f"sobre la {escape(ref)} de {_b(company_name)}:"
+        )
+        + _caja("Comentario", _p(texto, margen="0"), margen="6px 0 24px 0")
+        + (
+            _boton("Ver cotización (PDF)", pdf_url, margen="0 0 24px 0")
+            if pdf_url
+            else ""
+        )
+        + _p(
+            "Si tienes dudas, responde a tu vendedor o escríbenos por el chat de la tienda.",
+            margen="0",
+            suave=True,
+        )
+    )
+    html = _correo(
+        asunto=asunto,
+        previa=f"Comentario sobre la {ref} de {company_name}.",
+        contenido=contenido,
+    )
+    _enviar([contact_email], asunto, html)
+
+
 def notify_cotizacion_apro_ia_estado(
     admin_emails: list[str],
     company_name: str,

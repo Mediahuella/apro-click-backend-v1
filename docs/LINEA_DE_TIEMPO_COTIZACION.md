@@ -19,6 +19,7 @@ Tabla `quote_timeline_entries` (migración `037`). Servicio `quotes`.
 | `payment_status_changed` | cambio de `transfer_status` (webhooks de transferencias/créditos) | `{from, to, payment_method}` |
 | `draft_order_changed` | cambio de `draft_order_gid` (`to: null` = draft quitado) | `{from, to}` |
 | `order_linked` | `order_gid` pasa a tener valor | `{from, to}` |
+| `client_comment_sent` | `POST .../comment/send` (se guarda al enviar, con autor) | `{to, message}` |
 | `payment_confirmed` | derivado de `transfer_paid_at`, solo si no hay un `payment_status_changed` registrado (cotizaciones anteriores a la `037`) | `{payment_method}` |
 
 Implementación: listener `before_flush` en `src/shared/database/models/quote_timeline.py`
@@ -80,3 +81,20 @@ Errores:  400 · 401 · 403 (no es el autor) · 404 (comentario inexistente, de 
 ```
 
 No hay `DELETE`, por diseño.
+
+### Enviar el comentario para el cliente por correo
+
+```
+POST /api/v1/quotes/{quote_id}/comment/send
+Roles:    SUPERADMIN, ADMIN, SALES
+Payload:  { message: string }     // 1–2000 caracteres; el texto del campo «Comentario para el cliente»
+Response: 200 { data: { sent_to: string, entry: TimelineEntry } }
+Errores:  400 vacío, > 2000 o sin correo de contacto · 401 · 403 · 404
+```
+
+Encola el correo `comentario_cotizacion` (worker `notifications`) a quien pidió la
+cotización (`requested_by_email`) o, si no hay —cotización creada desde APRO IA—, al
+contacto de la empresa (`_attach_contact`). Lleva el autor, el texto y, si la
+cotización ya tiene PDF, el botón al PDF con link firmado. **No** modifica
+`quote.comment` ni el PDF (eso sigue siendo «Actualizar cotización»). Cada envío deja
+el hito `client_comment_sent`.
