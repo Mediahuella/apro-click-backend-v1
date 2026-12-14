@@ -11,6 +11,10 @@
   — SALES/ADMIN/SUPERADMIN, y además acotado a las empresas visibles del usuario
   (``_ensure_quote_in_scope``): un SALES no puede negociar cotizaciones de una
   empresa que no le corresponde aunque conozca el ``quote_id``.
+- ``GET /api/v1/quotes/{id}/timeline``, ``POST .../comments`` y
+  ``PATCH .../comments/{comment_id}`` — línea de tiempo interna (comentarios +
+  hitos). Lectura para los roles del panel, escritura SALES/ADMIN/SUPERADMIN;
+  un comentario solo lo edita su autor y no se borra. Mismo alcance por empresa.
 - ``POST /api/v1/quotes/webhooks/apro-ia`` — webhook del DMS externo APRO IA
   (header ``x-api-key``); sincroniza ``apro_ia_status`` y avisa a SALES en
   aprobación/rechazo. Ver ``docs/Webhook eventos.md``.
@@ -59,6 +63,8 @@ for path in possible_shared_paths:
 
 from services import apro_ia_client  # noqa: E402
 from services import quote_service  # noqa: E402
+from services import quote_timeline_service  # noqa: E402
+from database.models.quote_timeline import set_timeline_actor  # noqa: E402
 from utils.cognito_quote_access import (  # noqa: E402
     NEGOTIATE_ROLES,
     READ_ROLES,
@@ -105,6 +111,9 @@ def _require_negotiator() -> dict:
         raise UnauthorizedError("Se requiere Authorization: Bearer con access token")
     if user.get("role") not in NEGOTIATE_ROLES:
         raise ForbiddenError("Sin permisos para negociar cotizaciones")
+    # Los hitos que genere esta request (cambio de estado, draft, pedido) se
+    # atribuyen a este usuario en la línea de tiempo.
+    set_timeline_actor(user)
     return user
 
 
@@ -533,5 +542,75 @@ def get_quote(quote_id: str):
         raise InternalServerError("Error obteniendo cotización")
 
 
+# ---------------------------------------------------------------------------
+# Línea de tiempo interna (comentarios + hitos)
+# ---------------------------------------------------------------------------
+@app.get("/api/v1/quotes/<quote_id>/timeline")
+@tracer.capture_method
+def get_timeline(quote_id: str):
+    try:
+        user = _cognito_user_or_none()
+        if not user:
+            raise UnauthorizedError("Se requiere Authorization: Bearer con access token")
+        if user.get("role") not in READ_ROLES:
+            raise ForbiddenError("Sin permisos para ver cotizaciones")
+        _ensure_quote_in_scope(quote_id, user)
+        data = quote_timeline_service.list_timeline(quote_id, user=user)
+        return {"statusCode": 200, "message": "OK", "data": data}
+    except LookupError as e:
+        raise NotFoundError(str(e))
+    except (UnauthorizedError, ForbiddenError, NotFoundError):
+        raise
+    except Exception:
+        logger.exception("Error obteniendo la línea de tiempo de la cotización")
+        raise InternalServerError("Error obteniendo la línea de tiempo de la cotización")
+
+
+@app.post("/api/v1/quotes/<quote_id>/comments")
+@tracer.capture_method
+def create_comment(quote_id: str):
+    try:
+        user = _require_negotiator()
+        _ensure_quote_in_scope(quote_id, user)
+        data = quote_timeline_service.add_comment(
+            quote_id, app.current_event.json_body, user=user
+        )
+        return {"statusCode": 201, "message": "OK", "data": data}
+    except LookupError as e:
+        raise NotFoundError(str(e))
+    except ValueError as e:
+        raise BadRequestError(str(e))
+    except (UnauthorizedError, ForbiddenError, NotFoundError):
+        raise
+    except Exception:
+        logger.exception("Error guardando el comentario de la cotización")
+        raise InternalServerError("Error guardando el comentario de la cotización")
+
+
+@app.patch("/api/v1/quotes/<quote_id>/comments/<comment_id>")
+@tracer.capture_method
+def update_comment(quote_id: str, comment_id: str):
+    try:
+        user = _require_negotiator()
+        _ensure_quote_in_scope(quote_id, user)
+        data = quote_timeline_service.edit_comment(
+            quote_id, comment_id, app.current_event.json_body, user=user
+        )
+        return {"statusCode": 200, "message": "OK", "data": data}
+    except LookupError as e:
+        raise NotFoundError(str(e))
+    except PermissionError as e:
+        raise ForbiddenError(str(e))
+    except ValueError as e:
+        raise BadRequestError(str(e))
+    except (UnauthorizedError, ForbiddenError, NotFoundError):
+        raise
+    except Exception:
+        logger.exception("Error editando el comentario de la cotización")
+        raise InternalServerError("Error editando el comentario de la cotización")
+
+
 def lambda_handler(event: dict, context: LambdaContext):
+    # La Lambda reutiliza el proceso: el autor de los hitos es por request.
+    set_timeline_actor(None)
     return app.resolve(event, context)

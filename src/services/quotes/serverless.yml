@@ -151,6 +151,16 @@ functions:
       - httpApi:
           path: /api/v1/quotes/{quote_id}/order
           method: post
+      # Línea de tiempo interna (comentarios + hitos).
+      - httpApi:
+          path: /api/v1/quotes/{quote_id}/timeline
+          method: get
+      - httpApi:
+          path: /api/v1/quotes/{quote_id}/comments
+          method: post
+      - httpApi:
+          path: /api/v1/quotes/{quote_id}/comments/{comment_id}
+          method: patch
       - httpApi:
           path: /api/v1/quotes/{quote_id}
           method: get

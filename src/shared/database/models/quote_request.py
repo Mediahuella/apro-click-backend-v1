@@ -86,14 +86,20 @@ class QuoteRequest(Base, TimestampMixin, DictMixin):
     )
     requested_by_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
+    #: ``active_history`` en las columnas que alimentan la línea de tiempo
+    #: (``quote_timeline.TRACKED_COLUMNS``): así el listener conoce el valor
+    #: anterior aunque el atributo estuviera expirado al cambiarlo.
     status: Mapped[str] = mapped_column(
-        String(16), nullable=False, default="SOLICITADA", index=True
+        String(16), nullable=False, default="SOLICITADA", index=True,
+        active_history=True,
     )
 
     draft_order_gid: Mapped[str | None] = mapped_column(
-        String, nullable=True, index=True
+        String, nullable=True, index=True, active_history=True
     )
-    order_gid: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    order_gid: Mapped[str | None] = mapped_column(
+        String, nullable=True, index=True, active_history=True
+    )
 
     #: Descuento global negociado a nivel orden (``{valueType, value, title, description}``).
     order_applied_discount: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
@@ -133,7 +139,9 @@ class QuoteRequest(Base, TimestampMixin, DictMixin):
     #: Último estado reportado por el webhook de APRO IA (``Pendiente``,
     #: ``Pendiente Gerente Comercial``, ``Autorizada``, ``Rechazada``). No
     #: reemplaza ``status`` (ciclo Shopify/draft); es informativo del DMS externo.
-    apro_ia_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    apro_ia_status: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, active_history=True
+    )
 
     #: Identificadores del **espejo en el ambiente QA** de APRO IA
     #: (``dms-qa.apro.cl``). Solo se pueblan para las empresas de
@@ -158,7 +166,9 @@ class QuoteRequest(Base, TimestampMixin, DictMixin):
     #: Último estado reportado para ese documento de pago (``Aprobada``,
     #: ``Descartada``/``En papelera``, ``Anulada``). Crudo, tal cual lo envía
     #: APRO IA — la normalización vive en el servicio.
-    transfer_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    transfer_status: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, active_history=True
+    )
     #: Momento en que el pedido de Shopify quedó marcado como pagado
     #: (``orderMarkAsPaid`` exitoso). Sirve de guarda de idempotencia ante
     #: reintentos del webhook.

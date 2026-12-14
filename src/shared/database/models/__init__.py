@@ -17,6 +17,7 @@ from database.models.price_list import (
     ShopifyPriceSegment,
 )
 from database.models.quote_request import QuoteRequest, QuoteRequestLine
+from database.models.quote_timeline import QuoteTimelineEntry
 
 __all__ = [
     "Company",
@@ -35,4 +36,5 @@ __all__ = [
     "B2cPriceUpload",
     "QuoteRequest",
     "QuoteRequestLine",
+    "QuoteTimelineEntry",
 ]

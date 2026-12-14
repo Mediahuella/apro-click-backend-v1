@@ -1,0 +1,174 @@
+"""Línea de tiempo interna de la cotización: comentarios + hitos.
+
+Los hitos (``EVENT``) los registra solo el listener de
+``database.models.quote_timeline``; aquí se leen, se agregan los comentarios
+(``COMMENT``) y se editan. Un comentario no se borra: solo su autor lo edita
+y queda ``edited_at``.
+
+El alta de la cotización no se guarda como hito: se deriva de
+``quote_requests.created_at``, así también aparece en las cotizaciones
+anteriores a la migración ``037``. Lo mismo el pago confirmado
+(``transfer_paid_at``) cuando no hay un hito registrado que lo cubra.
+
+El alcance (que el usuario pueda ver la cotización) lo valida el handler
+antes de llamar a este módulo.
+"""
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import select
+
+from database.engine import get_session  # noqa: E402
+from database.models.quote_request import QuoteRequest  # noqa: E402
+from database.models.quote_timeline import (  # noqa: E402
+    COMMENT_MAX_LENGTH,
+    QuoteTimelineEntry,
+    user_display_name,
+)
+
+
+def _uuid(valor: str, mensaje: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(str(valor))
+    except ValueError as e:
+        raise LookupError(mensaje) from e
+
+
+def _texto_comentario(body: Any) -> str:
+    if not isinstance(body, dict):
+        raise ValueError("El cuerpo debe ser un objeto JSON")
+    texto = body.get("body")
+    if not isinstance(texto, str) or not texto.strip():
+        raise ValueError("El comentario no puede estar vacío")
+    texto = texto.strip()
+    if len(texto) > COMMENT_MAX_LENGTH:
+        raise ValueError(
+            f"El comentario supera los {COMMENT_MAX_LENGTH} caracteres"
+        )
+    return texto
+
+
+def _serializar(entry: QuoteTimelineEntry, user_id: str | None) -> dict[str, Any]:
+    data = entry.to_dict()
+    autor = data.pop("author_user_id", None)
+    nombre = data.pop("author_name", None)
+    data["author"] = {"id": autor, "name": nombre} if autor or nombre else None
+    data.pop("updated_at", None)
+    data["editable"] = bool(
+        entry.kind == "COMMENT" and autor and user_id and autor == user_id
+    )
+    data["derived"] = False
+    return data
+
+
+def _derivada(
+    quote: QuoteRequest, event_type: str, cuando: datetime, metadata: dict[str, Any]
+) -> dict[str, Any]:
+    return {
+        "id": f"{quote.id}:{event_type}",
+        "quote_request_id": str(quote.id),
+        "kind": "EVENT",
+        "event_type": event_type,
+        "body": None,
+        "metadata": metadata,
+        "author": None,
+        "created_at": cuando.isoformat(),
+        "edited_at": None,
+        "editable": False,
+        "derived": True,
+    }
+
+
+def _hitos_derivados(
+    quote: QuoteRequest, registradas: list[QuoteTimelineEntry]
+) -> list[dict[str, Any]]:
+    out = [
+        _derivada(
+            quote,
+            "quote_created",
+            quote.created_at,
+            {
+                "requested_by_name": quote.requested_by_name,
+                "requested_by_email": quote.requested_by_email,
+            },
+        )
+    ]
+    pago_registrado = any(
+        e.event_type == "payment_status_changed" for e in registradas
+    )
+    if quote.transfer_paid_at and not pago_registrado:
+        out.append(
+            _derivada(
+                quote,
+                "payment_confirmed",
+                quote.transfer_paid_at,
+                {"payment_method": quote.payment_method},
+            )
+        )
+    return out
+
+
+def list_timeline(quote_id: str, *, user: dict[str, Any]) -> dict[str, Any]:
+    qid = _uuid(quote_id, "Cotización no encontrada")
+    user_id = str(user.get("id") or "") or None
+    with get_session() as session:
+        quote = session.get(QuoteRequest, qid)
+        if not quote:
+            raise LookupError("Cotización no encontrada")
+        registradas = list(
+            session.scalars(
+                select(QuoteTimelineEntry)
+                .where(QuoteTimelineEntry.quote_request_id == qid)
+                .order_by(QuoteTimelineEntry.created_at, QuoteTimelineEntry.id)
+            ).all()
+        )
+        items = _hitos_derivados(quote, registradas) + [
+            _serializar(e, user_id) for e in registradas
+        ]
+    items.sort(key=lambda i: i["created_at"])
+    return {"items": items}
+
+
+def add_comment(
+    quote_id: str, body: Any, *, user: dict[str, Any]
+) -> dict[str, Any]:
+    texto = _texto_comentario(body)
+    qid = _uuid(quote_id, "Cotización no encontrada")
+    with get_session() as session:
+        if not session.get(QuoteRequest, qid):
+            raise LookupError("Cotización no encontrada")
+        entry = QuoteTimelineEntry(
+            quote_request_id=qid,
+            kind="COMMENT",
+            body=texto,
+            author_user_id=uuid.UUID(str(user["id"])),
+            author_name=user_display_name(user),
+        )
+        session.add(entry)
+        session.commit()
+        session.refresh(entry)
+        return _serializar(entry, str(user["id"]))
+
+
+def edit_comment(
+    quote_id: str, comment_id: str, body: Any, *, user: dict[str, Any]
+) -> dict[str, Any]:
+    """Edita un comentario. Solo su autor; los hitos no se editan."""
+    texto = _texto_comentario(body)
+    qid = _uuid(quote_id, "Cotización no encontrada")
+    cid = _uuid(comment_id, "Comentario no encontrado")
+    with get_session() as session:
+        entry = session.get(QuoteTimelineEntry, cid)
+        if not entry or entry.quote_request_id != qid or entry.kind != "COMMENT":
+            raise LookupError("Comentario no encontrado")
+        if str(entry.author_user_id or "") != str(user.get("id") or ""):
+            raise PermissionError("Solo el autor puede editar el comentario")
+        if entry.body != texto:
+            entry.body = texto
+            entry.edited_at = datetime.now(timezone.utc)
+            session.commit()
+            session.refresh(entry)
+        return _serializar(entry, str(user["id"]))
