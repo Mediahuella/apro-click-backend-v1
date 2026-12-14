@@ -3,6 +3,9 @@
 - ``POST /api/v1/quotes`` — público (X-Api-Key): el cliente solicita desde el carrito.
 - ``GET /api/v1/quotes`` y ``GET /api/v1/quotes/{id}`` — Cognito (panel) o storefront
   (X-Api-Key + ``shopify_company_id`` query).
+- ``GET /api/v1/quotes/dashboard?from=&to=&seller_id=`` — resumen comercial del
+  dashboard del panel (cotizaciones × pedidos del período). Mismo alcance que el
+  listado; ``seller_id`` solo lo usan SUPERADMIN/ADMIN.
 - ``GET /api/v1/quotes/{id}/pdf`` — Cognito / storefront / email (token HMAC); 302 al presigned.
 - ``GET /api/v1/quotes/{id}/pay?token=`` — token HMAC propio (``pay_url`` del
   listado/detalle); 302 al ``invoiceUrl`` del Draft Order (el mismo link de pago
@@ -64,8 +67,10 @@ for path in possible_shared_paths:
         break
 
 from services import apro_ia_client  # noqa: E402
+from services import dashboard_service  # noqa: E402
 from services import quote_service  # noqa: E402
 from services import quote_timeline_service  # noqa: E402
+from database.models.quote_request import QUOTE_SOURCES  # noqa: E402
 from database.models.quote_timeline import set_timeline_actor  # noqa: E402
 from utils.cognito_quote_access import (  # noqa: E402
     NEGOTIATE_ROLES,
@@ -305,11 +310,14 @@ def list_quotes():
             offset = int(params.get("offset", "0"))
         except ValueError as e:
             raise BadRequestError("limit y offset deben ser enteros") from e
+        if str(params.get("source") or "").strip().upper() not in ("", *QUOTE_SOURCES):
+            raise BadRequestError("source debe ser CARRITO, APRO_IA o VAMBEE_IA")
         data = quote_service.list_quotes(
             user=user,
             shopify_company_id=shopify_company_id,
             status=params.get("status"),
             q=params.get("q"),
+            source=params.get("source"),
             limit=limit,
             offset=offset,
         )
@@ -321,6 +329,37 @@ def list_quotes():
     except Exception:
         logger.exception("Error listando cotizaciones")
         raise InternalServerError("Error listando cotizaciones")
+
+
+@app.get("/api/v1/quotes/dashboard")
+@tracer.capture_method
+def quotes_dashboard():
+    """Resumen comercial del período. Va antes de ``/<quote_id>``: el resolver
+    toma la primera ruta que calza y ``dashboard`` pasaría por un ``quote_id``."""
+    try:
+        user = _cognito_user_or_none()
+        if not user:
+            raise UnauthorizedError("Se requiere Authorization: Bearer con access token")
+        if user.get("role") not in READ_ROLES:
+            raise ForbiddenError("Sin permisos para ver el resumen comercial")
+        params = _params()
+        try:
+            period = dashboard_service.parse_period(params.get("from"), params.get("to"))
+            data = dashboard_service.get_dashboard(
+                user=user,
+                period=period,
+                seller_id=(params.get("seller_id") or "").strip() or None,
+            )
+        except ValueError as e:
+            raise BadRequestError(str(e)) from e
+        return {"statusCode": 200, "message": "OK", "data": data}
+    except PermissionError as e:
+        raise UnauthorizedError(str(e))
+    except (BadRequestError, UnauthorizedError, ForbiddenError):
+        raise
+    except Exception:
+        logger.exception("Error armando el resumen comercial")
+        raise InternalServerError("Error armando el resumen comercial")
 
 
 @app.get("/api/v1/quotes/<quote_id>/pdf")

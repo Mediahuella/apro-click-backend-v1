@@ -107,6 +107,9 @@ functions:
           method: get
       # Rutas específicas antes que GET/PATCH /{quote_id}.
       - httpApi:
+          path: /api/v1/quotes/dashboard
+          method: get
+      - httpApi:
           path: /api/v1/quotes/webhooks/apro-ia
           method: post
       - httpApi:
