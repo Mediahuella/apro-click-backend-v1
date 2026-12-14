@@ -96,6 +96,18 @@ def _public_base_url() -> str:
     return (os.environ.get("QUOTES_PUBLIC_BASE_URL") or "").strip().rstrip("/")
 
 
+def _texto_opcional(valor: Any) -> str | None:
+    """Texto libre del body: ``null``/vacío = ``None``.
+
+    Antes se hacía ``str(valor).strip() or None``, que guardaba el texto
+    ``"None"`` cuando el panel mandaba ``null`` (pasó con el comentario para el
+    cliente y la condición de pago hasta el 14-12-2026).
+    """
+    if valor is None:
+        return None
+    return str(valor).strip() or None
+
+
 def pdf_email_url(quote_id: str) -> str:
     base = _public_base_url()
     token = sign_pdf_token(str(quote_id))
@@ -2094,18 +2106,16 @@ def update_quote_lines(quote_id: str, body: dict[str, Any]) -> dict[str, Any]:
             oad = body.get("order_applied_discount")
             quote.order_applied_discount = oad if isinstance(oad, dict) else None
         if "payment_terms_label" in body:
-            quote.payment_terms_label = (
-                str(body["payment_terms_label"]).strip() or None
-            )
+            quote.payment_terms_label = _texto_opcional(body["payment_terms_label"])
         if "validity_days" in body:
             try:
                 quote.validity_days = int(body["validity_days"])
             except (TypeError, ValueError):
                 pass
         if "comment" in body:
-            quote.comment = str(body["comment"]).strip() or None
+            quote.comment = _texto_opcional(body["comment"])
         if "staff_note" in body:
-            quote.staff_note = str(body["staff_note"]).strip() or None
+            quote.staff_note = _texto_opcional(body["staff_note"])
         if "shipping_line" in body:
             raw_sl = body.get("shipping_line")
             if raw_sl is None:

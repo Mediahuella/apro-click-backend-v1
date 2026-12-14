@@ -153,3 +153,11 @@ def test_comentario_viaja_a_apro_ia_con_el_flag(cotizada, monkeypatch):
     quote_service.update_quote_lines(qid, {"lines": [{"id": line_id, "comment": "ok"}]})
 
     assert efectos == ["pdf"]  # APRO IA + PDF, sin reescribir el Draft Order
+
+
+def test_null_en_textos_libres_no_guarda_el_texto_none():
+    from services.quote_service import _texto_opcional
+
+    assert _texto_opcional(None) is None
+    assert _texto_opcional("   ") is None
+    assert _texto_opcional(" Hola ") == "Hola"
