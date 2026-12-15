@@ -23,6 +23,16 @@ claude.ai, Claude Desktop, Claude Code, Cursor, Codex u otro cliente MCP.
   a mano (ver abajo). Escriben en la tienda **productiva** con mutations fijas (el cliente
   solo manda variables) y el token de la app «Apro Click Connector»; publicar necesita los
   scopes `read_publications`/`write_publications` de `aproclick-connector/shopify.app.toml`.
+- **Listas de precio de los catálogos** (mismo archivo, desde el 15-12-2026): permiso aparte
+  `write_price_lists` (hoy solo `carbi@mediahuella.com`). `shopify_listar_listas_precio`,
+  `shopify_ver_precios_fijos` (precios fijos de una lista, opcionalmente de un producto),
+  `shopify_fijar_precios` (`priceListFixedPricesAdd`, máx. 250 variantes, moneda tomada de
+  la lista) y `shopify_quitar_precios_fijos` (`priceListFixedPricesDelete`: la variante
+  pasa al ajuste porcentual de la lista, hoy 0 % = precio base de la tienda). Los catálogos
+  B2B ya tienen precio fijo en casi todas sus variantes (≈8.900, los carga el worker de
+  precios B2B), así que revertir = volver a fijar el precio anterior (consultarlo antes con
+  `shopify_ver_precios_fijos`); quitar solo sirve si la variante no tenía precio fijo. La
+  próxima carga del Excel de precios B2B pisa estos cambios. Usan los scopes `read_products`/`write_products` que la app ya tiene.
 - **Producción:** el stage `dev` atiende la tienda y la BD reales.
 
 ## Conectarse
@@ -62,6 +72,8 @@ Asignar o quitar permisos (con el usuario con escritura de `DATABASE_URL`):
 
 ```sql
 UPDATE users SET mcp_permissions = '{read_products,write_products}' WHERE lower(email) = 'correo@dominio';
+-- Precios fijos en las listas de precio de los catálogos (se suma a los anteriores):
+UPDATE users SET mcp_permissions = array_append(mcp_permissions, 'write_price_lists') WHERE lower(email) = 'correo@dominio';
 UPDATE users SET mcp_permissions = '{}' WHERE lower(email) = 'correo@dominio';
 ```
 

@@ -7,6 +7,8 @@ ejecutarlas:
   - ``read_products``: ver productos, colecciones y canales de venta.
   - ``write_products``: crear, editar y eliminar productos, variantes y colecciones,
     y publicarlos o despublicarlos en canales de venta.
+  - ``write_price_lists``: ver las listas de precio de los catálogos B2B y fijar o
+    quitar precios fijos por variante (``priceListFixedPricesAdd``/``Delete``).
 
 Las mutations son fijas (el cliente solo manda variables), así que el filtro de
 solo lectura de ``shopify_graphql`` sigue intacto. Tienda productiva
@@ -23,6 +25,7 @@ from services.tools import ConsultaRechazada, _json, enviar_graphql
 
 LEER = "read_products"
 ESCRIBIR = "write_products"
+PRECIOS = "write_price_lists"
 MAX_IDS = 250
 MAX_VARIANTES = 100
 
@@ -449,6 +452,130 @@ def shopify_despublicar(recurso_id: str, canal_ids: list[str]) -> str:
     return _publicacion(recurso_id, canal_ids, "publishableUnpublish")
 
 
+# --------------------------------------------------------------------------- #
+# Listas de precio de los catálogos (write_price_lists)
+# --------------------------------------------------------------------------- #
+@_herramienta(PRECIOS, lectura=True)
+def shopify_listar_listas_precio() -> str:
+    """[Requiere permiso write_price_lists] Listas de precio de la tienda con su catálogo
+    (B2B: PYME, Empresa-Distribuidor (Mediana), Gran Empresa), moneda, ajuste porcentual
+    sobre el precio base (`parent.adjustment`, hoy 0 %) y cuántos precios fijos tiene
+    (en los catálogos B2B, casi todas las variantes: los carga la lista de precios B2B).
+    El `id` (gid://shopify/PriceList/…) es el que usan las demás herramientas de precios."""
+    return _json(_ejecutar(
+        """query($n: Int!) { priceLists(first: $n) { nodes {
+             id name currency fixedPricesCount
+             parent { adjustment { type value } }
+             catalog { id title status } } } }""",
+        {"n": 100},
+    ))
+
+
+@_herramienta(PRECIOS, lectura=True)
+def shopify_ver_precios_fijos(lista_precio_id: str, producto_id: str | None = None, limite: int = 100) -> str:
+    """[Requiere permiso write_price_lists] Precios FIJOS de una lista de precio,
+    opcionalmente solo los de un producto (`producto_id`, número o GID). Consúltalo SIEMPRE
+    antes de fijar precios y guarda los valores: revertir = volver a fijar el precio
+    anterior con shopify_fijar_precios. Máximo 250."""
+    query = f"product_id:{gid(producto_id, 'Product').rsplit('/', 1)[1]}" if producto_id else None
+    return _json(_ejecutar(
+        """query($id: ID!, $n: Int!, $q: String) {
+             priceList(id: $id) {
+               id name currency fixedPricesCount catalog { title }
+               prices(first: $n, originType: FIXED, query: $q) { nodes {
+                 price { amount currencyCode } compareAtPrice { amount currencyCode }
+                 variant { id sku title product { id title } } } }
+             }
+           }""",
+        {"id": gid(lista_precio_id, "PriceList"), "n": max(1, min(int(limite), 250)), "q": query},
+    ))
+
+
+def _moneda_lista(lista_gid: str) -> dict[str, Any]:
+    lista = _ejecutar("query($id: ID!) { priceList(id: $id) { id name currency catalog { title } } }",
+                      {"id": lista_gid}).get("priceList")
+    if not lista:
+        raise ConsultaRechazada(f"No existe la lista de precio {lista_gid}. Revisa shopify_listar_listas_precio.")
+    return lista
+
+
+def _monto(valor: Any, campo: str) -> str:
+    try:
+        monto = float(str(valor).strip())
+    except (TypeError, ValueError):
+        raise ConsultaRechazada(f"{campo} inválido: {valor!r}. Usa un número, p. ej. \"12990\".") from None
+    if monto < 0:
+        raise ConsultaRechazada(f"{campo} no puede ser negativo.")
+    return str(valor).strip()
+
+
+@_herramienta(PRECIOS)
+def shopify_fijar_precios(lista_precio_id: str, precios: list[dict[str, Any]]) -> str:
+    """[Requiere permiso write_price_lists] Fija precios por variante en la lista de
+    precio de un catálogo (`priceListFixedPricesAdd`), en la tienda PRODUCTIVA: las
+    empresas de ese catálogo pasan a ver ese precio. Si la variante ya tenía precio fijo
+    (lo normal en los catálogos B2B), se reemplaza. Cada precio: {"variante_id": "…" (número
+    o GID de ProductVariant), "precio": "12990", "precio_comparacion": "14990" (opcional)},
+    en la moneda de la lista (CLP; precios netos como el resto del catálogo B2B). Máximo
+    250 por llamada. Antes de llamarla, consulta shopify_ver_precios_fijos y guarda los
+    precios anteriores: revertir = volver a llamarla con esos valores. Confirma con el
+    usuario antes. Nota: la carga de la lista de precios B2B (Excel del panel) vuelve a
+    fijar los precios de todas sus variantes y pisa lo que se haya cambiado aquí."""
+    if not precios or not isinstance(precios, list):
+        raise ConsultaRechazada("Indica al menos un precio.")
+    if len(precios) > MAX_IDS:
+        raise ConsultaRechazada(f"Máximo {MAX_IDS} precios por llamada.")
+    validados = []
+    for p in precios:
+        if not isinstance(p, dict) or not p.get("variante_id") or p.get("precio") in (None, ""):
+            raise ConsultaRechazada("Cada precio debe traer `variante_id` y `precio`.")
+        comparacion = p.get("precio_comparacion")
+        validados.append((gid(p["variante_id"], "ProductVariant"), _monto(p["precio"], "precio"),
+                          None if comparacion in (None, "") else _monto(comparacion, "precio_comparacion")))
+    # La moneda sale de la lista (y de paso se confirma que existe) antes de escribir.
+    lista = _moneda_lista(gid(lista_precio_id, "PriceList"))
+    moneda = lista["currency"]
+    entradas = []
+    for variante, precio, comparacion in validados:
+        entrada: dict[str, Any] = {"variantId": variante, "price": {"amount": precio, "currencyCode": moneda}}
+        if comparacion is not None:
+            entrada["compareAtPrice"] = {"amount": comparacion, "currencyCode": moneda}
+        entradas.append(entrada)
+    resultado = _ejecutar(
+        """mutation($priceListId: ID!, $prices: [PriceListPriceInput!]!) {
+             priceListFixedPricesAdd(priceListId: $priceListId, prices: $prices) {
+               prices { price { amount currencyCode } compareAtPrice { amount } variant { id sku } }
+               userErrors { field message code }
+             }
+           }""",
+        {"priceListId": lista["id"], "prices": entradas},
+        "priceListFixedPricesAdd",
+    )
+    return _json({"lista": {"id": lista["id"], "nombre": lista["name"], "catalogo": (lista.get("catalog") or {}).get("title")},
+                  "fijados": resultado.get("prices")})
+
+
+@_herramienta(PRECIOS, destructiva=True)
+def shopify_quitar_precios_fijos(lista_precio_id: str, variante_ids: list[str]) -> str:
+    """[Requiere permiso write_price_lists] Quita precios fijos de una lista de precio
+    (`priceListFixedPricesDelete`), en la tienda PRODUCTIVA: esas variantes pasan al
+    precio que da el ajuste porcentual de la lista, hoy 0 %, o sea el precio BASE de la
+    tienda (no el precio B2B). Úsala solo para revertir un precio fijado a una variante
+    que NO tenía precio fijo antes; si lo tenía, revierte volviendo a fijar el valor
+    anterior con shopify_fijar_precios. Máximo 250 por llamada. Confirma con el usuario
+    antes."""
+    resultado = _ejecutar(
+        """mutation($priceListId: ID!, $variantIds: [ID!]!) {
+             priceListFixedPricesDelete(priceListId: $priceListId, variantIds: $variantIds) {
+               deletedFixedPriceVariantIds userErrors { field message code }
+             }
+           }""",
+        {"priceListId": gid(lista_precio_id, "PriceList"), "variantIds": _gids(variante_ids, "ProductVariant")},
+        "priceListFixedPricesDelete",
+    )
+    return _json({"quitados": resultado.get("deletedFixedPriceVariantIds")})
+
+
 HERRAMIENTAS: list[Callable[..., str]] = [
     shopify_listar_productos,
     shopify_ver_producto,
@@ -468,4 +595,8 @@ HERRAMIENTAS: list[Callable[..., str]] = [
     shopify_quitar_productos_de_coleccion,
     shopify_publicar,
     shopify_despublicar,
+    shopify_listar_listas_precio,
+    shopify_ver_precios_fijos,
+    shopify_fijar_precios,
+    shopify_quitar_precios_fijos,
 ]

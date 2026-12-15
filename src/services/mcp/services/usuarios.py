@@ -25,7 +25,7 @@ from typing import Any
 ROLES_PERMITIDOS = frozenset({"SUPERADMIN", "ADMIN", "MCP"})
 #: Permisos extra por usuario (``users.mcp_permissions``, migración 036). Se asignan
 #: a mano a cada usuario; ningún rol los trae por defecto.
-PERMISOS_VALIDOS = frozenset({"read_products", "write_products"})
+PERMISOS_VALIDOS = frozenset({"read_products", "write_products", "write_price_lists"})
 ESTADOS_PERMITIDOS = frozenset({"ACTIVE", "PENDING"})
 _CACHE_SEGUNDOS = 60
 
