@@ -322,3 +322,26 @@ def test_cotizacion_antigua_con_pedido_muestra_su_estado_actual(db):
     assert foto["metadata"]["order_name"] == "#1234"
     assert foto["metadata"]["financial_status"] == "paid"
     assert foto["metadata"]["fulfillment_status"] == "fulfilled"
+
+
+def test_listado_trae_cantidad_y_ultimo_comentario(db):
+    from services import quote_service
+
+    get_session, quote_id = db
+    from datetime import datetime, timedelta, timezone
+
+    primero = quote_timeline_service.add_comment(quote_id, {"body": "Primero"}, user=AUTOR)
+    quote_timeline_service.add_comment(quote_id, {"body": "x" * 300}, user=OTRO)
+    with get_session() as session:  # en SQLite ambos quedan con la misma hora
+        entry = session.get(QuoteTimelineEntry, uuid_mod.UUID(primero["id"]))
+        entry.created_at = datetime.now(timezone.utc) - timedelta(hours=1)
+        session.commit()
+    otra = {"id": str(uuid_mod.uuid4())}
+    items = [{"id": quote_id}, otra]
+    with get_session() as session:
+        quote_service._attach_comments(session, items)
+    assert items[0]["comments_count"] == 2
+    ultimo = items[0]["last_comment"]
+    assert ultimo["author_name"] == "Matías Ramírez"
+    assert len(ultimo["body"]) == quote_service.COMMENT_PREVIEW_CHARS and ultimo["body"].endswith("…")
+    assert otra["comments_count"] == 0 and otra["last_comment"] is None

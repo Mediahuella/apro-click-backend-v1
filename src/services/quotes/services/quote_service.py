@@ -49,6 +49,7 @@ from database.models.quote_request import (  # noqa: E402
     QuoteRequest,
     QuoteRequestLine,
 )
+from database.models.quote_timeline import QuoteTimelineEntry  # noqa: E402
 from database.models.shopify_order import ShopifyOrder  # noqa: E402
 from database.models.user import User  # noqa: E402
 from database.models.user_company import UserCompany  # noqa: E402
@@ -340,6 +341,52 @@ def _attach_seller(session: Session, quotes: list[dict[str, Any]]) -> None:
 def _gid_tail(value: str | None) -> str:
     """``gid://shopify/Customer/123`` y ``123`` comparan igual."""
     return str(value or "").strip().rsplit("/", 1)[-1]
+
+
+COMMENT_PREVIEW_CHARS = 140
+
+
+def _attach_comments(session: Session, quotes: list[dict[str, Any]]) -> None:
+    """Añade ``comments_count`` y ``last_comment`` (autor, fecha y extracto) con los
+    comentarios internos de la línea de tiempo. Solo para el panel: los comentarios
+    nunca van al cliente."""
+    ids = [uuid.UUID(str(q["id"])) for q in quotes if q.get("id")]
+    for q in quotes:
+        q["comments_count"] = 0
+        q["last_comment"] = None
+    if not ids:
+        return
+    counts = dict(
+        session.execute(
+            select(QuoteTimelineEntry.quote_request_id, func.count())
+            .where(QuoteTimelineEntry.quote_request_id.in_(ids), QuoteTimelineEntry.kind == "COMMENT")
+            .group_by(QuoteTimelineEntry.quote_request_id)
+        ).all()
+    )
+    if not counts:
+        return
+    last: dict[uuid.UUID, QuoteTimelineEntry] = {}
+    for entry in session.scalars(
+        select(QuoteTimelineEntry)
+        .where(QuoteTimelineEntry.quote_request_id.in_(list(counts)), QuoteTimelineEntry.kind == "COMMENT")
+        .order_by(QuoteTimelineEntry.created_at.desc())
+    ):
+        last.setdefault(entry.quote_request_id, entry)
+    for q in quotes:
+        qid = uuid.UUID(str(q["id"]))
+        if qid not in counts:
+            continue
+        q["comments_count"] = int(counts[qid])
+        entry = last.get(qid)
+        if entry is not None:
+            body = (entry.body or "").strip()
+            if len(body) > COMMENT_PREVIEW_CHARS:
+                body = body[: COMMENT_PREVIEW_CHARS - 1].rstrip() + "…"
+            q["last_comment"] = {
+                "author_name": entry.author_name,
+                "created_at": entry.created_at.isoformat() if entry.created_at else None,
+                "body": body,
+            }
 
 
 def _attach_contact(session: Session, quotes: list[dict[str, Any]]) -> None:
@@ -693,6 +740,8 @@ def list_quotes(
         _attach_seller(session, items)
         _attach_contact(session, items)
         _attach_order(session, items, pedidos)
+        if user is not None:
+            _attach_comments(session, items)
         if pedidos:
             session.commit()
         return {"total": total, "items": items}
