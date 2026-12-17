@@ -19,18 +19,25 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select
+from aws_lambda_powertools import Logger
+from sqlalchemy import or_, select
 
 from database.engine import get_session  # noqa: E402
 from database.models.quote_request import QuoteRequest  # noqa: E402
 from database.models.shopify_order import ShopifyOrder  # noqa: E402
+from database.models.user import User  # noqa: E402
 from database.models.quote_timeline import (  # noqa: E402
     COMMENT_MAX_LENGTH,
     QuoteTimelineEntry,
     user_display_name,
 )
-from notifications.sqs_publisher import encolar_comentario_cotizacion  # noqa: E402
+from notifications.sqs_publisher import (  # noqa: E402
+    encolar_comentario_cotizacion,
+    encolar_comentario_interno_cotizacion,
+)
 from services import quote_service  # noqa: E402
+
+logger = Logger()
 
 
 def _uuid(valor: str, mensaje: str) -> uuid.UUID:
@@ -194,7 +201,64 @@ def add_comment(
         session.add(entry)
         session.commit()
         session.refresh(entry)
-        return _serializar(entry, str(user["id"]))
+        resultado = _serializar(entry, str(user["id"]))
+        try:
+            _avisar_comentario(session, qid, texto, user)
+        except Exception:  # el aviso nunca debe impedir guardar el comentario
+            logger.exception("No se pudo avisar el comentario al equipo", extra={"quote_id": str(qid)})
+        return resultado
+
+
+def destinatarios_comentario(session, quote: QuoteRequest, author_id: str) -> list[str]:
+    """Equipo que recibe el aviso de un comentario: el vendedor de la empresa (misma
+    resolución que el listado), quienes ya comentaron la cotización y los
+    SUPERADMIN/ADMIN activos. Nunca el autor del comentario."""
+    data = {"company_id": str(quote.company_id) if quote.company_id else None}
+    quote_service._attach_seller(session, [data])
+    ids: set[uuid.UUID] = set()
+    vendedor = data.get("assigned_sales_user") or {}
+    if vendedor.get("id"):
+        ids.add(uuid.UUID(vendedor["id"]))
+    ids.update(
+        uid
+        for uid in session.scalars(
+            select(QuoteTimelineEntry.author_user_id).where(
+                QuoteTimelineEntry.quote_request_id == quote.id,
+                QuoteTimelineEntry.kind == "COMMENT",
+                QuoteTimelineEntry.author_user_id.is_not(None),
+            )
+        ).all()
+    )
+    condicion = User.role.in_(("SUPERADMIN", "ADMIN"))
+    if ids:
+        condicion = or_(condicion, User.id.in_(ids))
+    usuarios = session.scalars(
+        select(User).where(condicion, User.status == "ACTIVE").order_by(User.email)
+    ).all()
+    autor = str(author_id)
+    emails: list[str] = []
+    for u in usuarios:
+        email = (u.email or "").strip()
+        if email and str(u.id) != autor and email.lower() not in {e.lower() for e in emails}:
+            emails.append(email)
+    return emails
+
+
+def _avisar_comentario(session, qid: uuid.UUID, texto: str, user: dict[str, Any]) -> None:
+    quote = session.get(QuoteRequest, qid)
+    if not quote:
+        return
+    emails = destinatarios_comentario(session, quote, str(user["id"]))
+    if not emails:
+        return
+    encolar_comentario_interno_cotizacion(
+        staff_emails=emails,
+        company_name=(quote.company.name if quote.company else None) or quote.requested_by_name or "Sin empresa",
+        folio=quote.folio,
+        quote_id=str(qid),
+        message=texto,
+        author_name=user_display_name(user),
+    )
 
 
 def edit_comment(

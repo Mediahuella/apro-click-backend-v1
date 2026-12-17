@@ -37,6 +37,7 @@ from notifications.ses_email import (  # noqa: E402
     notify_confirmacion_solicitud,
     notify_cotizacion_apro_ia_estado,
     notify_comentario_cotizacion,
+    notify_comentario_interno_cotizacion,
     notify_cotizacion_lista,
     notify_new_request,
     notify_nueva_cotizacion,
@@ -48,6 +49,14 @@ from notifications.ses_email import (  # noqa: E402
 logger = Logger()
 
 _HANDLERS: dict[str, Any] = {
+    "comentario_interno_cotizacion": lambda p: notify_comentario_interno_cotizacion(
+        staff_emails=p["staff_emails"],
+        company_name=p["company_name"],
+        folio=p.get("folio"),
+        quote_id=p["quote_id"],
+        message=p["message"],
+        author_name=p.get("author_name"),
+    ),
     "nueva_solicitud": lambda p: notify_new_request(
         admin_emails=p["admin_emails"],
         company_name=p["company_name"],

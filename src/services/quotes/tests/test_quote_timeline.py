@@ -345,3 +345,53 @@ def test_listado_trae_cantidad_y_ultimo_comentario(db):
     assert ultimo["author_name"] == "Matías Ramírez"
     assert len(ultimo["body"]) == quote_service.COMMENT_PREVIEW_CHARS and ultimo["body"].endswith("…")
     assert otra["comments_count"] == 0 and otra["last_comment"] is None
+
+
+def test_comentario_avisa_al_equipo_sin_el_autor(db, monkeypatch):
+    from database.models.company import Company
+    from database.models.user import User
+
+    get_session, quote_id = db
+    vendedor_id, admin_id, autor_id, previo_id = (uuid_mod.uuid4() for _ in range(4))
+    with get_session() as session:
+        session.add_all([
+            User(id=vendedor_id, cognito_sub="vendedor@x.cl", email="vendedor@x.cl", role="SALES", status="ACTIVE"),
+            User(id=admin_id, cognito_sub="admin@x.cl", email="admin@x.cl", role="ADMIN", status="ACTIVE"),
+            User(id=uuid_mod.uuid4(), cognito_sub="baja@x.cl", email="baja@x.cl", role="ADMIN", status="DISABLED"),
+            User(id=uuid_mod.uuid4(), cognito_sub="otro.vendedor@x.cl", email="otro.vendedor@x.cl", role="SALES", status="ACTIVE"),
+            User(id=autor_id, cognito_sub="autor@x.cl", email="autor@x.cl", role="SUPERADMIN", status="ACTIVE"),
+            User(id=previo_id, cognito_sub="previo@x.cl", email="previo@x.cl", role="SALES", status="ACTIVE"),
+        ])
+        company = Company(name="ACME SPA", referred_by_user_id=vendedor_id)
+        session.add(company)
+        session.flush()
+        quote = session.get(QuoteRequest, uuid_mod.UUID(quote_id))
+        quote.company_id = company.id
+        quote.folio = "CO-000123"
+        session.commit()
+
+    enviados = []
+    monkeypatch.setattr(quote_timeline_service, "encolar_comentario_interno_cotizacion",
+                        lambda **kw: enviados.append(kw))
+    previo = {**AUTOR, "id": str(previo_id)}
+    quote_timeline_service.add_comment(quote_id, {"body": "Primero"}, user=previo)
+    enviados.clear()
+
+    autor = {**AUTOR, "id": str(autor_id), "given_name": "Ana", "family_name": "Soto"}
+    quote_timeline_service.add_comment(quote_id, {"body": "Ojo con el despacho"}, user=autor)
+    assert len(enviados) == 1
+    aviso = enviados[0]
+    assert sorted(aviso["staff_emails"]) == ["admin@x.cl", "previo@x.cl", "vendedor@x.cl"]
+    assert aviso["company_name"] == "ACME SPA" and aviso["folio"] == "CO-000123"
+    assert aviso["message"] == "Ojo con el despacho" and aviso["author_name"] == "Ana Soto"
+
+
+def test_si_el_aviso_falla_el_comentario_igual_se_guarda(db, monkeypatch):
+    get_session, quote_id = db
+
+    def _falla(*a, **kw):
+        raise RuntimeError("SQS caído")
+
+    monkeypatch.setattr(quote_timeline_service, "_avisar_comentario", _falla)
+    creado = quote_timeline_service.add_comment(quote_id, {"body": "Hola"}, user=AUTOR)
+    assert creado["body"] == "Hola"

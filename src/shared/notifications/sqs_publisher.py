@@ -185,6 +185,28 @@ def encolar_comentario_cotizacion(
     )
 
 
+def encolar_comentario_interno_cotizacion(
+    staff_emails: list[str],
+    company_name: str,
+    folio: str | None,
+    quote_id: str,
+    message: str,
+    author_name: str | None = None,
+) -> None:
+    """Encola el aviso al equipo de un comentario nuevo en la línea de tiempo."""
+    _encolar(
+        "comentario_interno_cotizacion",
+        {
+            "staff_emails": staff_emails,
+            "company_name": company_name,
+            "folio": folio,
+            "quote_id": quote_id,
+            "message": message,
+            "author_name": author_name,
+        },
+    )
+
+
 def encolar_cotizacion_apro_ia_estado(
     admin_emails: list[str],
     company_name: str,

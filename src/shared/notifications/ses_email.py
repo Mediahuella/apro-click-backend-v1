@@ -844,6 +844,43 @@ def notify_comentario_cotizacion(
     _enviar([contact_email], asunto, html)
 
 
+def notify_comentario_interno_cotizacion(
+    staff_emails: list[str],
+    company_name: str,
+    folio: str | None,
+    quote_id: str,
+    message: str,
+    author_name: str | None = None,
+) -> None:
+    """Avisa al equipo que alguien dejó un comentario en la línea de tiempo de una cotización."""
+    if not staff_emails or not (message or "").strip():
+        return
+    ref = f"cotización {folio}" if folio else "cotización"
+    autor = (author_name or "").strip() or "Alguien del equipo"
+    asunto = f"Nuevo comentario en la {ref}: {company_name}"
+    texto = "<br>".join(escape(linea) for linea in message.strip().splitlines())
+    filas = [("Empresa", escape(company_name))]
+    if folio:
+        filas.append(("Folio", escape(folio)))
+    filas.append(("Comentó", escape(autor)))
+    contenido = (
+        _antetitulo("Aviso interno · Cotizaciones")
+        + _titulo("Nuevo", "comentario", chico=True)
+        + _p(f"{_b(autor)} dejó un comentario en la {escape(ref)} de {_b(company_name)}:")
+        + _caja("Comentario", _p(texto, margen="0"), margen="6px 0 24px 0")
+        + _datos(filas)
+        + _boton("Ver la cotización", f"{ADMIN_PANEL_URL}/quotes/{quote_id}")
+    )
+    html = _correo(
+        asunto=asunto,
+        previa=f"{autor} comentó la {ref} de {company_name}.",
+        contenido=contenido,
+        pie=PIE_EQUIPO,
+        aviso=("info", "Comentario en la línea de tiempo"),
+    )
+    _enviar(staff_emails, asunto, html)
+
+
 def notify_cotizacion_apro_ia_estado(
     admin_emails: list[str],
     company_name: str,
