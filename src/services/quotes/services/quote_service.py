@@ -555,6 +555,9 @@ def create_public_request(shop_domain: str, payload: dict[str, Any]) -> dict[str
             raise ValueError("Ninguna línea válida en la solicitud")
         session.add(quote)
         session.flush()
+        # El carrito calcula «a pedido» con el stock de cuando cargó la página: un
+        # producto agregado después sin recargar llega como no a pedido (AC-000851).
+        _refresh_on_demand(session, quote, list(quote.lines))
         quote_id = str(quote.id)
         company_name = (company.name if company else None) or quote.requested_by_name or shopify_company_id
         line_count = len(quote.lines)
@@ -1952,7 +1955,7 @@ def _load_for_negotiation(session: Session, quote_id: str) -> QuoteRequest:
 def _refresh_on_demand(
     session, quote: QuoteRequest, lines: list[QuoteRequestLine]
 ) -> None:
-    """Recalcula «a pedido» de las líneas cuya cantidad cambió.
+    """Recalcula «a pedido» de las líneas nuevas del carrito o con otra cantidad.
 
     Misma regla que la tienda (``draft_order_service.is_on_demand``): subir la
     cantidad por sobre el stock deja la línea a pedido, y bajarla puede
