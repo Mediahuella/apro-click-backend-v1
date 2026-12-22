@@ -45,6 +45,8 @@ def entorno(monkeypatch):
     llamadas: list[tuple[str, dict]] = []
 
     def _graphql(shop, token, query, variables):
+        if "direccionesDraft" in query:
+            return {"draftOrder": None}
         if "draftOrderUpdate" in query:
             llamadas.append(("update", variables))
             return {"draftOrderUpdate": {"draftOrder": {"id": variables["id"]}, "userErrors": []}}

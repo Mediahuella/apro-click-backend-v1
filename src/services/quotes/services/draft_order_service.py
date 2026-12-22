@@ -247,6 +247,27 @@ query estadoDraftsCotizaciones($ids: [ID!]!) {
 #: Tope de ids por llamada a ``nodes`` (Shopify admite hasta 250).
 _NODES_BATCH = 100
 
+_CAMPOS_DIRECCION = """
+  firstName lastName companyName address1 address2 city zoneCode zip countryCode phone
+"""
+
+_DRAFT_ORDER_ADDRESSES = f"""
+query direccionesDraft($id: ID!) {{
+  draftOrder(id: $id) {{
+    shippingAddress {{ address1 }}
+    billingAddress {{ address1 }}
+    purchasingEntity {{
+      ... on PurchasingCompany {{
+        location {{
+          shippingAddress {{ {_CAMPOS_DIRECCION} }}
+          billingAddress {{ {_CAMPOS_DIRECCION} }}
+        }}
+      }}
+    }}
+  }}
+}}
+"""
+
 _DRAFT_ORDER_COMPLETE = """
 mutation completarDraft($id: ID!, $paymentPending: Boolean) {
   draftOrderComplete(id: $id, paymentPending: $paymentPending) {
@@ -684,6 +705,65 @@ def _poner_atributos_facturacion(
         raise ValueError(f"draftOrderUpdate (datos de facturación): {format_user_errors(errs)}")
 
 
+def _a_mailing_address(direccion: dict | None) -> dict | None:
+    """``CompanyAddress`` de Shopify → ``MailingAddressInput`` (sin campos vacíos)."""
+    d = direccion or {}
+    if not d.get("address1"):
+        return None
+    campos = {
+        "firstName": d.get("firstName"),
+        "lastName": d.get("lastName"),
+        "company": d.get("companyName"),
+        "address1": d.get("address1"),
+        "address2": d.get("address2"),
+        "city": d.get("city"),
+        "provinceCode": d.get("zoneCode"),
+        "zip": d.get("zip"),
+        "countryCode": d.get("countryCode") or "CL",
+        "phone": d.get("phone"),
+    }
+    return {k: v for k, v in campos.items() if v}
+
+
+def _poner_direcciones(shop_domain: str, token: str, quote: QuoteRequest) -> None:
+    """Copia al Draft Order las direcciones de la sucursal antes de completarlo.
+
+    Las pone el cliente en el checkout; un draft completado desde el backend no
+    pasa por ahí y el pedido nacía sin despacho ni facturación (#1204). La de
+    facturación solo se puede fijar aquí: Shopify no la deja editar en el pedido.
+    No pisa las que el draft ya tenga. Best-effort: no bloquea el pedido.
+    """
+    try:
+        data = graphql_call(
+            shop_domain, token, _DRAFT_ORDER_ADDRESSES, {"id": quote.draft_order_gid}
+        )
+        draft = data.get("draftOrder") or {}
+        sucursal = (draft.get("purchasingEntity") or {}).get("location") or {}
+        despacho = _a_mailing_address(sucursal.get("shippingAddress"))
+        facturacion = _a_mailing_address(sucursal.get("billingAddress"))
+        cambios: dict = {}
+        if not draft.get("shippingAddress") and (despacho or facturacion):
+            cambios["shippingAddress"] = despacho or facturacion
+        if not draft.get("billingAddress") and (facturacion or despacho):
+            cambios["billingAddress"] = facturacion or despacho
+        if not cambios:
+            return
+        data = graphql_call(
+            shop_domain,
+            token,
+            _DRAFT_ORDER_UPDATE,
+            {"id": quote.draft_order_gid, "input": cambios},
+        )
+        errs = (data.get("draftOrderUpdate") or {}).get("userErrors") or []
+        if errs:
+            raise ValueError(f"draftOrderUpdate (direcciones): {format_user_errors(errs)}")
+    except Exception:
+        logger.exception(
+            "No se pudieron poner las direcciones en el Draft Order",
+            extra={"quote_id": str(quote.id)},
+        )
+
+
 def complete_quote(
     session: Session, quote: QuoteRequest, *, payment_pending: bool = True
 ) -> dict:
@@ -703,6 +783,7 @@ def complete_quote(
         raise ValueError("La cotización no tiene Draft Order asociado")
     shop_domain, token = resolve_store_token(session, quote.shop_domain)
     _poner_atributos_facturacion(session, shop_domain, token, quote)
+    _poner_direcciones(shop_domain, token, quote)
     data = graphql_call(
         shop_domain,
         token,
