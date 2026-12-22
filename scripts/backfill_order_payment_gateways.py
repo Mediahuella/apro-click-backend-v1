@@ -45,6 +45,7 @@ from sqlalchemy import select  # noqa: E402
 from database.engine import get_session  # noqa: E402
 from database.models.shopify import ShopifyAppInstallation  # noqa: E402
 from database.models.shopify_order import ShopifyOrder  # noqa: E402
+from services.order_service import gateways_sin_fallidos  # noqa: E402
 
 #: Shopify acepta hasta 250 nodos por consulta; 50 deja margen de costo de query.
 _LOTE = 50
@@ -71,7 +72,10 @@ def _graphql(shop_domain: str, token: str, query: str, variables: dict) -> dict:
 _QUERY = """
 query($ids: [ID!]!) {
   nodes(ids: $ids) {
-    ... on Order { id name paymentGatewayNames }
+    ... on Order {
+      id name tags paymentGatewayNames
+      transactions(first: 20) { status gateway }
+    }
   }
 }
 """
@@ -125,7 +129,11 @@ def main() -> int:
                 ids = [f"gid://shopify/Order/{r.shopify_order_id}" for r in lote]
                 data = _graphql(shop_domain, token, _QUERY, {"ids": ids})
                 por_gid = {
-                    n["id"]: n.get("paymentGatewayNames") or []
+                    n["id"]: gateways_sin_fallidos(
+                        n.get("paymentGatewayNames") or [],
+                        n.get("transactions") or [],
+                        n.get("tags") or [],
+                    )
                     for n in data.get("nodes") or []
                     if n
                 }

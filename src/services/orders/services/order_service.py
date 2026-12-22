@@ -428,6 +428,79 @@ def _payment_gateways_for_storage(order: dict[str, Any]) -> list[str]:
     return [str(g).strip() for g in raw if str(g or "").strip()]
 
 
+_ORDER_TRANSACTIONS = """
+query mediosDePago($id: ID!) {
+  order(id: $id) { tags transactions(first: 100) { status gateway } }
+}
+"""
+
+#: Estados de una transacción que nunca llegó a cobrar.
+_FAILED_TRANSACTION_STATUSES = {"FAILURE", "ERROR"}
+
+
+def gateways_sin_fallidos(
+    gateways: list[str],
+    transactions: list[dict[str, Any]],
+    tags: list[str] | set[str],
+) -> list[str]:
+    """Quita los medios de pago cuyos intentos fallaron todos.
+
+    Shopify deja en ``payment_gateway_names`` también los intentos fallidos
+    (#1204: tres Webpay rechazados y luego transferencia). Un medio sin
+    transacciones que lo identifiquen se conserva. Con la etiqueta
+    ``transferencia``, el pago ``manual`` es una transferencia bancaria.
+    """
+    estados: dict[str, set[str]] = {}
+    for t in transactions:
+        nombre = str(t.get("gateway") or "").strip().lower()
+        estados.setdefault(nombre, set()).add(str(t.get("status") or "").upper())
+    vigentes = [
+        g
+        for g in gateways
+        if not estados.get(g.lower())
+        or estados[g.lower()] - _FAILED_TRANSACTION_STATUSES
+    ]
+    if "transferencia" in {str(t).strip().lower() for t in tags}:
+        vigentes = ["Bank Deposit" if g.lower() == "manual" else g for g in vigentes]
+    # Si fallaron todos, se conserva lo que informó Shopify.
+    return list(dict.fromkeys(vigentes)) or gateways
+
+
+def _resolve_payment_gateways(shop_domain: str, order: dict[str, Any]) -> list[str]:
+    """Medios de pago del webhook, sin los que solo tienen intentos fallidos.
+
+    El payload no trae las transacciones: solo se consultan a Shopify si hay
+    más de un medio. Best-effort: si falla, se guarda lo que trajo el webhook.
+    """
+    gateways = _payment_gateways_for_storage(order)
+    if len(gateways) < 2:
+        return gateways_sin_fallidos(gateways, [], _order_tags(order))
+    try:
+        # Sesión propia y ya cerrada al llamar a Shopify (el pool es de una conexión).
+        with get_session() as session:
+            token = session.scalar(
+                select(ShopifyAppInstallation.shopify_access_token).where(
+                    ShopifyAppInstallation.shop_domain == shop_domain
+                )
+            )
+        if not (token or "").strip():
+            return gateways
+        gid = f"gid://shopify/Order/{_coerce_shopify_order_id(order['id'])}"
+        data = graphql_call(
+            shop_domain, token.strip(), _ORDER_TRANSACTIONS, {"id": gid}, timeout=8
+        )
+        node = data.get("order") or {}
+        return gateways_sin_fallidos(
+            gateways, node.get("transactions") or [], node.get("tags") or []
+        )
+    except Exception:  # noqa: BLE001 — best-effort
+        logger.exception(
+            "No se pudieron revisar los intentos de pago del pedido",
+            extra={"shopify_order_id": str(order.get("id"))},
+        )
+        return gateways
+
+
 def _total_from_payload(order: dict[str, Any]) -> Decimal | None:
     v = order.get("current_total_price")
     if v is not None and not isinstance(v, (dict, list)):
@@ -591,7 +664,7 @@ def upsert_from_shopify_payload(
     updated = _parse_shopify_ts(
         order.get("updated_at") or order.get("updatedAt")
     )
-    gateways = _payment_gateways_for_storage(order)
+    gateways = _resolve_payment_gateways(shop_domain, order)
     pickup_date, pickup_location = _pickup_from_order(order)
     tag_with: tuple[str, str] | None = None
     billing: list[dict[str, str]] = []
