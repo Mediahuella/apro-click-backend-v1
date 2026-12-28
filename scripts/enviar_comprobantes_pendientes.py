@@ -17,6 +17,7 @@ Variables de entorno (desde .env raíz o shell):
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -27,6 +28,8 @@ sys.path.insert(0, str(_SCRIPTS))
 from dotenv_loader import load_root_dotenv_defaults  # noqa: E402
 
 load_root_dotenv_defaults(_ROOT)
+# quote_service crea clientes de AWS al importarse.
+os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-2")
 
 for p in (_ROOT / "src" / "shared", _ROOT / "src" / "services" / "quotes"):
     if str(p) not in sys.path:
