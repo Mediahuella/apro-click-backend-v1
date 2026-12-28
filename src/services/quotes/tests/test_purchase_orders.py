@@ -105,7 +105,9 @@ def test_exige_clave_credito_y_tipo():
     assert _crear(key="mala")["statusCode"] == 401
     assert _crear(empresa="200")["statusCode"] == 400
     assert _crear(empresa="999")["statusCode"] == 400
-    assert _crear(tipo="text/html")["statusCode"] == 400
+    for tipo in ("text/html", "image/jpeg", "image/png", ""):
+        r = _crear(tipo=tipo)
+        assert r["statusCode"] == 400 and "PDF" in r["body"]
 
 
 def test_no_confirma_archivo_ajeno_ni_falso(entorno):
@@ -113,6 +115,18 @@ def test_no_confirma_archivo_ajeno_ni_falso(entorno):
     for empresa, k in (("200", key), ("100", "otro/archivo.pdf"), ("100", f"../{key}")):
         r = _http("POST", f"{BASE}/confirm", body={"shopify_company_id": empresa, "key": k})
         assert r["statusCode"] == 404
-    entorno.contenido = b"<html>"
-    r = _http("POST", f"{BASE}/confirm", body={"shopify_company_id": "100", "key": key})
+    # Una imagen renombrada a .pdf tampoco pasa: se mira el contenido.
+    for contenido in (b"<html>", b"\x89PNG datos"):
+        entorno.contenido = contenido
+        r = _http("POST", f"{BASE}/confirm", body={"shopify_company_id": "100", "key": key})
+        assert r["statusCode"] == 400
+    entorno.contenido = b"\x89PNG datos"
+    imagen = key.replace(".pdf", ".png")
+    r = _http("POST", f"{BASE}/confirm", body={"shopify_company_id": "100", "key": imagen})
     assert r["statusCode"] == 400
+
+
+def test_el_link_de_una_imagen_anterior_sigue_abriendo():
+    key = f"oc/100/{uuid.uuid4()}.png"
+    query = {"key": key, "token": svc.sign_purchase_order_token(key)}
+    assert _http("GET", f"{BASE}/file", query=query, key="")["statusCode"] == 302

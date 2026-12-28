@@ -89,6 +89,7 @@ def verify_upload(bucket_name: str, key: str, content_type: str) -> int:
         if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "AccessDenied"):
             raise ValueError("El archivo aún no se ha subido. Intenta nuevamente.") from e
         raise
-    if not objeto["Body"].read().startswith(TIPOS[content_type][1]):
-        raise ValueError("El archivo no es un PDF, JPG o PNG válido")
+    extension, firma = TIPOS[content_type]
+    if not objeto["Body"].read().startswith(firma):
+        raise ValueError(f"El archivo no es un {extension.upper()} válido")
     return int(objeto["ContentRange"].rsplit("/", 1)[-1])

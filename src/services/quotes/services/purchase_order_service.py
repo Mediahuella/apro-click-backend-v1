@@ -24,8 +24,10 @@ from database.models.company import Company
 from services import s3_uploads
 from utils.quotes_api_key import sign_purchase_order_token, verify_purchase_order_token
 
+#: Solo se reciben PDF. ``jpg``/``png`` siguen en la ruta para que abran los links
+#: de pedidos anteriores al 28-12-2026.
+_CONTENT_TYPE = "application/pdf"
 _KEY_RE = re.compile(r"^oc/(\d+)/[0-9a-f-]{36}\.(pdf|jpg|png)$")
-_TIPO_POR_EXTENSION = {ext: tipo for tipo, (ext, _) in s3_uploads.TIPOS.items()}
 
 
 class PurchaseOrderNotFoundError(LookupError):
@@ -37,7 +39,8 @@ def _numeric_id(shopify_company_id: str) -> str:
 
 
 def create_upload(shopify_company_id: str, body: dict[str, Any]) -> dict[str, Any]:
-    content_type = s3_uploads.content_type_valido(body.get("content_type"))
+    if str(body.get("content_type") or "").strip().lower() != _CONTENT_TYPE:
+        raise ValueError("La orden de compra debe ser un archivo PDF")
     empresa = _numeric_id(shopify_company_id)
     with get_session() as session:
         payment_type = session.scalar(
@@ -45,10 +48,10 @@ def create_upload(shopify_company_id: str, body: dict[str, Any]) -> dict[str, An
         )
     if payment_type != "CREDIT":
         raise ValueError("La empresa no tiene crédito habilitado")
-    key = f"oc/{empresa}/{uuid.uuid4()}.{s3_uploads.TIPOS[content_type][0]}"
+    key = f"oc/{empresa}/{uuid.uuid4()}.pdf"
     return {
         "key": key,
-        "upload": s3_uploads.presigned_form(s3_uploads.bucket(), key, content_type),
+        "upload": s3_uploads.presigned_form(s3_uploads.bucket(), key, _CONTENT_TYPE),
     }
 
 
@@ -57,7 +60,9 @@ def confirm_upload(shopify_company_id: str, body: dict[str, Any]) -> dict[str, A
     partes = _KEY_RE.match(key)
     if not partes or partes[1] != _numeric_id(shopify_company_id):
         raise PurchaseOrderNotFoundError("Archivo no encontrado")
-    s3_uploads.verify_upload(s3_uploads.bucket(), key, _TIPO_POR_EXTENSION[partes[2]])
+    if partes[2] != "pdf":
+        raise ValueError("La orden de compra debe ser un archivo PDF")
+    s3_uploads.verify_upload(s3_uploads.bucket(), key, _CONTENT_TYPE)
     token = sign_purchase_order_token(key)
     if not token:
         raise RuntimeError("QUOTES_PDF_LINK_SECRET no está configurado en el entorno")
