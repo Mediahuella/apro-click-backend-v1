@@ -10,14 +10,18 @@ Flujo (página «Comprobantes», extensión ``comprobantes-cliente``):
 3. ``confirm_upload``: comprueba que el archivo llegó y es lo que dice ser, lo
    deja ``RECIBIDO`` e intenta enviarlo a APRO IA.
 
-El envío a APRO IA es best-effort y está **apagado** mientras no exista
-``APRO_IA_RECEIPTS_PATH``: los comprobantes quedan con ``apro_ia_sent_at``
-nulo y ``scripts/enviar_comprobantes_pendientes.py`` los envía después.
+A APRO IA se le envía un JSON con el pedido y un link estable al archivo
+(``file_redirect_url``), no el archivo. El envío es best-effort y va al ambiente
+``APRO_IA_RECEIPTS_ENV`` (``qa`` por defecto). En QA solo se envían los de las
+empresas de ``APRO_IA_QA_ALLOWED_RUTS``: los del resto quedan pendientes
+(``apro_ia_sent_at`` nulo) y ``scripts/enviar_comprobantes_pendientes.py`` los
+envía cuando se active producción.
 
 El resultado lo trae el webhook de transferencias (``apply_transfer_result``).
 """
 from __future__ import annotations
 
+import os
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -37,6 +41,7 @@ from database.models.transfer_receipt import (
     TransferReceipt,
 )
 from services import apro_ia_client, s3_uploads
+from utils.quotes_api_key import sign_receipt_token, verify_receipt_token
 
 logger = Logger()
 
@@ -189,10 +194,48 @@ def confirm_upload(shopify_company_id: str, receipt_id: str) -> dict[str, Any]:
     return payload
 
 
+def _file_url(receipt_id: str) -> str:
+    token = sign_receipt_token(receipt_id)
+    base = (os.environ.get("QUOTES_PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    if not token or not base:
+        raise RuntimeError(
+            "Faltan QUOTES_PDF_LINK_SECRET o QUOTES_PUBLIC_BASE_URL en el entorno"
+        )
+    return f"{base}/api/v1/quotes/transfer-receipts/{receipt_id}/file?token={token}"
+
+
+def file_redirect_url(receipt_id: str, token: str | None) -> str:
+    """URL prefirmada de corta duración para el link que recibió APRO IA."""
+    if not verify_receipt_token(receipt_id, token):
+        raise ReceiptNotFoundError("Comprobante no encontrado")
+    with get_session() as session:
+        receipt = session.get(TransferReceipt, _uuid(receipt_id))
+        if receipt is None or receipt.status == RECEIPT_SUBIENDO:
+            raise ReceiptNotFoundError("Comprobante no encontrado")
+        bucket, key = receipt.s3_bucket, receipt.s3_key
+    return s3_uploads.download_url(bucket, key)
+
+
+def _destino_permitido(order: ShopifyOrder) -> bool:
+    """En QA, solo empresas de prueba: un cliente real no debe llegar allá."""
+    # Import diferido: quote_service importa este módulo.
+    from services.quote_service import _qa_habilita_rut
+
+    if apro_ia_client.comprobantes_env() != apro_ia_client.ENV_QA:
+        return True
+    return _qa_habilita_rut(order.company.billing_rut if order.company else None)
+
+
+def _timestamp(fecha: datetime) -> str:
+    if fecha.tzinfo is None:
+        fecha = fecha.replace(tzinfo=timezone.utc)
+    return fecha.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def send_to_apro_ia(receipt_id: str) -> bool:
     """Envía el comprobante a APRO IA. ``False`` si no se envió.
 
-    La sesión se cierra antes de llamar a S3 y APRO IA: el pool tiene una sola
+    La sesión se cierra antes de llamar a APRO IA: el pool tiene una sola
     conexión y no conviene retenerla durante la red.
     """
     if not apro_ia_client.comprobantes_habilitados():
@@ -211,20 +254,22 @@ def send_to_apro_ia(receipt_id: str) -> bool:
         ):
             return False
         order = receipt.order
-        bucket, key = receipt.s3_bucket, receipt.s3_key
-        datos = {
-            "receipt_id": str(receipt.id),
-            "order": (order.order_name or "").lstrip("#"),
-            "rut": (order.company.billing_rut if order.company else None) or "",
-            "amount": str(int(order.total_price)) if order.total_price is not None else "",
-            "file_name": receipt.file_name,
-            "content_type": receipt.content_type,
-        }
+        if not _destino_permitido(order):
+            logger.info(
+                "Comprobante guardado; la empresa no participa del QA de APRO IA",
+                extra={"receipt_id": receipt_id},
+            )
+            return False
+        numero = (order.order_name or "").lstrip("#")
+        fecha = receipt.uploaded_at or datetime.now(timezone.utc)
 
     error: str | None = None
     try:
-        contenido = s3_uploads.s3().get_object(Bucket=bucket, Key=key)["Body"].read()
-        apro_ia_client.enviar_comprobante(contenido=contenido, **datos)
+        apro_ia_client.enviar_comprobante(
+            order=f"AC#{numero}",
+            url_file=_file_url(receipt_id),
+            timestamp=_timestamp(fecha),
+        )
     except Exception as e:  # noqa: BLE001 — se guarda y se reintenta con el script
         logger.exception(
             "Error enviando comprobante a APRO IA", extra={"receipt_id": receipt_id}
@@ -242,7 +287,7 @@ def send_to_apro_ia(receipt_id: str) -> bool:
 
 
 def pending_receipt_ids(session: Session) -> list[str]:
-    """Vigentes sin entregar a APRO IA (los reemplazados no se envían)."""
+    """Vigentes por entregar al ambiente activo (los reemplazados no se envían)."""
     vigentes: dict[uuid.UUID, TransferReceipt] = {}
     for receipt in session.scalars(
         select(TransferReceipt)
@@ -253,7 +298,9 @@ def pending_receipt_ids(session: Session) -> list[str]:
     return [
         str(r.id)
         for r in vigentes.values()
-        if r.status == RECEIPT_RECIBIDO and r.apro_ia_sent_at is None
+        if r.status == RECEIPT_RECIBIDO
+        and r.apro_ia_sent_at is None
+        and _destino_permitido(r.order)
     ]
 
 

@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import uuid
 from contextlib import contextmanager
 from decimal import Decimal
+from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 from botocore.exceptions import ClientError
@@ -37,6 +39,9 @@ class _S3Fake:
         assert ["content-length-range", 1, s3_uploads.MAX_BYTES] in Conditions
         return {"url": f"https://{Bucket}.s3", "fields": {**Fields, "key": Key}}
 
+    def generate_presigned_url(self, operacion, *, Params, ExpiresIn):
+        return f"https://{Params['Bucket']}.s3/{Params['Key']}"
+
     def get_object(self, *, Bucket, Key, Range=None):
         if Key not in self.objetos:
             raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
@@ -66,7 +71,8 @@ def db(monkeypatch):
     )
     monkeypatch.setenv("TRANSFER_RECEIPTS_BUCKET", "comprobantes")
     monkeypatch.setenv("QUOTES_PUBLIC_API_KEY", "clave")
-    monkeypatch.delenv("APRO_IA_RECEIPTS_PATH", raising=False)
+    for var in ("APRO_IA_RECEIPTS_ENV", "APRO_IA_RECEIPTS_URL", "APRO_IA_RECEIPTS_URL_QA"):
+        monkeypatch.delenv(var, raising=False)
     return _get_session
 
 
@@ -169,24 +175,64 @@ def test_nombre_de_archivo_saneado():
     assert s3_uploads.clean_file_name(None, "comprobante") == "comprobante"
 
 
-def test_envio_habilitado_marca_enviado_y_no_repite(db, pedido, s3, monkeypatch):
+@pytest.fixture()
+def envio_qa(monkeypatch):
     enviados = []
-    monkeypatch.setenv("APRO_IA_RECEIPTS_PATH", "/comprobantes")
+    monkeypatch.setenv("APRO_IA_RECEIPTS_URL_QA", "https://qa.test/proof")
+    monkeypatch.setenv("APRO_IA_QA_ALLOWED_RUTS", "76.486.379-8")
+    monkeypatch.setenv("QUOTES_PUBLIC_BASE_URL", "https://api.test")
+    monkeypatch.setenv("QUOTES_PDF_LINK_SECRET", "secreto")
     monkeypatch.setattr(apro_ia_client, "enviar_comprobante", lambda **k: enviados.append(k))
+    return enviados
+
+
+def test_envio_habilitado_marca_enviado_y_no_repite(db, pedido, s3, envio_qa):
     rid = _subir(s3, pedido)
     svc.confirm_upload("100", rid)
     svc.confirm_upload("100", rid)
-    assert len(enviados) == 1
-    assert enviados[0]["order"] == "1013" and enviados[0]["amount"] == "11900"
-    assert enviados[0]["contenido"].startswith(b"%PDF")
+    assert len(envio_qa) == 1
+    enviado = envio_qa[0]
+    assert set(enviado) == {"order", "url_file", "timestamp"}
+    assert enviado["order"] == "AC#1013"
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", enviado["timestamp"])
     assert _estado(db, rid).apro_ia_sent_at is not None
 
+    # El link que recibe APRO IA abre el archivo sin sesión ni API key.
+    link = urlsplit(enviado["url_file"])
+    assert link.netloc == "api.test"
+    codigo, resp = _http_crudo("GET", link.path, query=dict(parse_qsl(link.query)), key="")
+    assert codigo == 302
+    location = (resp.get("headers") or {}).get("Location") or resp["multiValueHeaders"]["Location"][0]
+    assert location.endswith(f"{pedido}/{rid}.pdf")
+    assert _http_crudo("GET", link.path, query={"token": "malo"}, key="")[0] == 404
+    assert _http_crudo("GET", link.path, key="")[0] == 404
 
-def test_si_apro_ia_falla_el_cliente_no_se_entera_y_queda_pendiente(db, pedido, s3, monkeypatch):
+
+def test_en_qa_un_cliente_real_queda_pendiente_para_produccion(
+    db, pedido, s3, envio_qa, monkeypatch
+):
+    monkeypatch.setenv("APRO_IA_QA_ALLOWED_RUTS", "11111111-1")
+    rid = _subir(s3, pedido)
+    svc.confirm_upload("100", rid)
+    assert envio_qa == [] and _estado(db, rid).apro_ia_sent_at is None
+    with db() as s:
+        assert svc.pending_receipt_ids(s) == []
+
+    # Con prod elegido pero sin URL, sigue apagado; con URL, se envía.
+    monkeypatch.setenv("APRO_IA_RECEIPTS_ENV", "prod")
+    assert svc.send_to_apro_ia(rid) is False
+    monkeypatch.setenv("APRO_IA_RECEIPTS_URL", "https://prod.test/proof")
+    with db() as s:
+        assert svc.pending_receipt_ids(s) == [rid]
+    assert svc.send_to_apro_ia(rid) is True
+
+
+def test_si_apro_ia_falla_el_cliente_no_se_entera_y_queda_pendiente(
+    db, pedido, s3, envio_qa, monkeypatch
+):
     def falla(**_):
         raise RuntimeError("HTTP 500")
 
-    monkeypatch.setenv("APRO_IA_RECEIPTS_PATH", "/comprobantes")
     monkeypatch.setattr(apro_ia_client, "enviar_comprobante", falla)
     rid = _subir(s3, pedido)
     assert svc.confirm_upload("100", rid)["status"] == "RECIBIDO"
@@ -195,25 +241,26 @@ def test_si_apro_ia_falla_el_cliente_no_se_entera_y_queda_pendiente(db, pedido, 
         assert svc.pending_receipt_ids(s) == [rid]
 
 
-def test_multipart_de_apro_ia(monkeypatch):
-    llamada = {}
-    monkeypatch.setenv("APRO_IA_RECEIPTS_PATH", "/comprobantes")
-    monkeypatch.setattr(
-        apro_ia_client,
-        "_enviar",
-        lambda metodo, path, data, ct, **k: llamada.update(path=path, data=data, ct=ct),
-    )
-    apro_ia_client.enviar_comprobante(
-        contenido=b"%PDF\r\n\x00", file_name="p.pdf", content_type="application/pdf",
-        order="1013", rut="76486379-8", amount="11900", receipt_id="abc",
-    )
-    from email import message_from_bytes
+def test_peticion_a_apro_ia(monkeypatch):
+    peticiones = []
 
-    msg = message_from_bytes(b"Content-Type: " + llamada["ct"].encode() + b"\r\n\r\n" + llamada["data"])
-    partes = {p.get_param("name", header="content-disposition"): p for p in msg.get_payload()}
-    assert partes["order"].get_payload() == "1013"
-    assert partes["file"].get_filename() == "p.pdf"
-    assert b"%PDF\r\n\x00\r\n--" in llamada["data"]
+    class _Resp(io.BytesIO):
+        status = 200
+
+    def _urlopen(req, timeout):
+        peticiones.append(req)
+        return _Resp(b"ok")
+
+    monkeypatch.delenv("APRO_IA_RECEIPTS_ENV", raising=False)
+    monkeypatch.setenv("APRO_IA_RECEIPTS_URL_QA", "https://qa.test/proof")
+    monkeypatch.setenv("APRO_IA_BEARER_TOKEN_QA", "token-qa")
+    monkeypatch.setattr(apro_ia_client.urllib.request, "urlopen", _urlopen)
+    datos = {"order": "AC#1013", "url_file": "https://a/b", "timestamp": "2026-12-28T12:00:00Z"}
+    apro_ia_client.enviar_comprobante(**datos)
+    req = peticiones[0]
+    assert (req.get_method(), req.full_url) == ("POST", "https://qa.test/proof")
+    assert json.loads(req.data) == datos
+    assert req.get_header("Authorization") == "Bearer token-qa"
 
 
 def test_webhook_resuelve_el_comprobante(db, pedido, s3):
@@ -232,7 +279,7 @@ def test_webhook_resuelve_el_comprobante(db, pedido, s3):
     assert _estado(db, rid).status == "RECHAZADO"
 
 
-def _http(metodo, ruta, *, body=None, query=None, key="clave"):
+def _http_crudo(metodo, ruta, *, body=None, query=None, key="clave"):
     resp = quotes_handler.lambda_handler(
         {
             "version": "2.0", "routeKey": "$default", "rawPath": ruta, "rawQueryString": "",
@@ -244,7 +291,12 @@ def _http(metodo, ruta, *, body=None, query=None, key="clave"):
         },
         None,
     )
-    return resp["statusCode"], json.loads(resp["body"])
+    return resp["statusCode"], resp
+
+
+def _http(metodo, ruta, **kw):
+    codigo, resp = _http_crudo(metodo, ruta, **kw)
+    return codigo, json.loads(resp["body"])
 
 
 def test_endpoints(pedido, s3):

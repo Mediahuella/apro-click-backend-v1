@@ -25,7 +25,6 @@ from services import s3_uploads
 from utils.quotes_api_key import sign_purchase_order_token, verify_purchase_order_token
 
 _KEY_RE = re.compile(r"^oc/(\d+)/[0-9a-f-]{36}\.(pdf|jpg|png)$")
-_LINK_TTL = 300
 _TIPO_POR_EXTENSION = {ext: tipo for tipo, (ext, _) in s3_uploads.TIPOS.items()}
 
 
@@ -71,8 +70,4 @@ def file_redirect_url(key: str, token: str | None) -> str:
     """URL prefirmada de corta duración para el link estable del pedido."""
     if not _KEY_RE.match(key) or not verify_purchase_order_token(key, token):
         raise PurchaseOrderNotFoundError("Archivo no encontrado")
-    return s3_uploads.s3().generate_presigned_url(
-        "get_object",
-        Params={"Bucket": s3_uploads.bucket(), "Key": key},
-        ExpiresIn=_LINK_TTL,
-    )
+    return s3_uploads.download_url(s3_uploads.bucket(), key)

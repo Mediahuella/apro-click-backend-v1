@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Envía a APRO IA los comprobantes de transferencia que quedaron pendientes.
 
-Sirve para los que se subieron con el envío apagado (sin
-``APRO_IA_RECEIPTS_PATH``) y para reintentar los que fallaron. Solo toma el
-comprobante vigente de cada pedido que siga sin resolver.
+Sirve para los que se subieron con el envío apagado o en QA y para reintentar
+los que fallaron. Solo toma el comprobante vigente de cada pedido que siga sin
+resolver; con ``APRO_IA_RECEIPTS_ENV=qa``, solo los de empresas de prueba.
 
 Uso:
   python3 scripts/enviar_comprobantes_pendientes.py            # dry-run
   python3 scripts/enviar_comprobantes_pendientes.py --apply    # envía
 
 Variables de entorno (desde .env raíz o shell):
-  DATABASE_URL, APRO_IA_BASE_URL, APRO_IA_BEARER_TOKEN, APRO_IA_RECEIPTS_PATH
-  y credenciales AWS con lectura del bucket de comprobantes (AWS_PROFILE).
+  DATABASE_URL, APRO_IA_RECEIPTS_ENV, APRO_IA_RECEIPTS_URL o _QA,
+  APRO_IA_BEARER_TOKEN o _QA,
+  APRO_IA_QA_ALLOWED_RUTS, QUOTES_PUBLIC_BASE_URL y QUOTES_PDF_LINK_SECRET.
 """
 from __future__ import annotations
 
@@ -43,14 +44,14 @@ def main() -> int:
 
     with get_session() as session:
         ids = transfer_receipt_service.pending_receipt_ids(session)
-    print(f"Comprobantes pendientes de envío: {len(ids)}")
+    print(f"Comprobantes pendientes de envío ({apro_ia_client.comprobantes_env()}): {len(ids)}")
     if not args.apply:
         for receipt_id in ids:
             print(f"  {receipt_id}")
         print("Dry-run: no se envió nada. Usa --apply para enviar.")
         return 0
     if not apro_ia_client.comprobantes_habilitados():
-        print("error: APRO_IA_RECEIPTS_PATH no está configurado", file=sys.stderr)
+        print("error: falta la URL de comprobantes del ambiente elegido", file=sys.stderr)
         return 1
     fallidos = 0
     for receipt_id in ids:

@@ -5,8 +5,8 @@ Endpoints:
   GET    /quotation/aproclick/{folio}      — obtener cotización
   PATCH  /quotation/aproclick/{folio}      — editar productos / comentario
   GET    /quotation/aproclick/download/{folio} — descargar PDF (bytes)
-  POST   {APRO_IA_RECEIPTS_PATH}           — comprobante de transferencia
-                                             (contrato propuesto, sin confirmar)
+  POST   {APRO_IA_RECEIPTS_URL[_QA]}       — comprobante de transferencia (URL
+                                             completa: es otro host)
 
 Observaciones del ambiente QA (verificadas con pruebas reales):
   - La creación responde HTTP 201, no 200.
@@ -21,7 +21,6 @@ import json
 import os
 import urllib.error
 import urllib.request
-import uuid
 from typing import Any
 
 from aws_lambda_powertools import Logger
@@ -92,23 +91,11 @@ def _request(
     Para respuestas application/pdf devuelve (status, bytes).
     Lanza RuntimeError en errores HTTP o de red.
     """
-    data = json.dumps(body).encode() if body is not None else None
-    return _enviar(method, path, data, "application/json", timeout=timeout, env=env)
-
-
-def _enviar(
-    method: str,
-    path: str,
-    data: bytes | None,
-    content_type: str,
-    *,
-    timeout: int,
-    env: str,
-) -> tuple[int, Any]:
     url = f"{_base_url(env)}{path}"
+    data = json.dumps(body).encode() if body is not None else None
     headers = {
         "Authorization": f"Bearer {_token(env)}",
-        "Content-Type": content_type,
+        "Content-Type": "application/json",
     }
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
@@ -307,58 +294,47 @@ def build_productos(
 # ---------------------------------------------------------------------------
 # Comprobantes de transferencia
 # ---------------------------------------------------------------------------
-def _receipts_path() -> str:
-    return (os.environ.get("APRO_IA_RECEIPTS_PATH") or "").strip()
+def comprobantes_env() -> str:
+    """Ambiente que recibe los comprobantes: ``qa`` hasta que APRO publique prod."""
+    return (os.environ.get("APRO_IA_RECEIPTS_ENV") or ENV_QA).strip().lower()
+
+
+def _receipts_url() -> str:
+    var = _env_var("APRO_IA_RECEIPTS_URL", comprobantes_env())
+    return (os.environ.get(var) or "").strip()
 
 
 def comprobantes_habilitados() -> bool:
-    """El envío está apagado hasta que APRO IA entregue su endpoint."""
-    return bool(_receipts_path())
+    """Sin URL para el ambiente elegido, el envío está apagado."""
+    return bool(_receipts_url())
 
 
-def enviar_comprobante(
-    *,
-    contenido: bytes,
-    file_name: str,
-    content_type: str,
-    order: str,
-    rut: str,
-    amount: str,
-    receipt_id: str,
-) -> None:
-    """Envía el comprobante de transferencia de un pedido (multipart).
+def enviar_comprobante(*, order: str, url_file: str, timestamp: str) -> None:
+    """Avisa a APRO IA que hay un comprobante de transferencia (JSON con el link).
 
-    **Contrato propuesto por nosotros** (``docs/Comprobantes APRO IA.md``), aún
-    sin confirmar: si APRO IA define otro, lo único que cambia es esta función.
+    Va a un host propio (``webhook-qa.apro.cl``), no al DMS, con el mismo bearer
+    token del ambiente.
     """
-    boundary = uuid.uuid4().hex
-    partes = b"".join(
-        (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="{campo}"\r\n\r\n{valor}\r\n'
-        ).encode()
-        for campo, valor in (
-            ("order", order),
-            ("rut", rut),
-            ("amount", amount),
-            ("receipt_id", receipt_id),
-        )
+    env = comprobantes_env()
+    req = urllib.request.Request(
+        _receipts_url(),
+        data=json.dumps(
+            {"order": order, "url_file": url_file, "timestamp": timestamp}
+        ).encode(),
+        headers={
+            "Authorization": f"Bearer {_token(env)}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
     )
-    data = (
-        partes
-        + (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="{file_name}"\r\n'
-            f"Content-Type: {content_type}\r\n\r\n"
-        ).encode()
-        + contenido
-        + f"\r\n--{boundary}--\r\n".encode()
-    )
-    _enviar(
-        "POST",
-        _receipts_path(),
-        data,
-        f"multipart/form-data; boundary={boundary}",
-        timeout=15,
-        env=ENV_PROD,
-    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            logger.info(
+                "Comprobante enviado a APRO IA",
+                extra={"env": env, "order": order, "status": resp.status},
+            )
+    except urllib.error.HTTPError as exc:
+        detalle = exc.read().decode(errors="replace")[:500]
+        raise RuntimeError(f"APRO IA[{env}] HTTP {exc.code}: {detalle}") from exc
+    except Exception as exc:
+        raise RuntimeError(f"APRO IA[{env}] error de red: {exc}") from exc

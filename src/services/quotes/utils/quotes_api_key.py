@@ -112,3 +112,21 @@ def verify_purchase_order_token(key: str, token: str | None) -> bool:
     if not expected or not token:
         return False
     return hmac.compare_digest(expected.encode(), token.strip().encode())
+
+
+def sign_receipt_token(receipt_id: str) -> str:
+    """Token HMAC-SHA256 del link al comprobante que recibe APRO IA."""
+    secret = _link_secret()
+    if not secret:
+        return ""
+    return hmac.new(
+        secret.encode("utf-8"), f"comprobante:{receipt_id}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+def verify_receipt_token(receipt_id: str, token: str | None) -> bool:
+    """Compara en tiempo constante el token del comprobante."""
+    expected = sign_receipt_token(receipt_id)
+    if not expected or not token:
+        return False
+    return hmac.compare_digest(expected.encode(), token.strip().encode())

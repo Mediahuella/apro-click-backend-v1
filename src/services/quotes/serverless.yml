@@ -41,9 +41,12 @@ provider:
     QUOTES_PUBLIC_BASE_URL: ${env:QUOTES_PUBLIC_BASE_URL, ''}
     QUOTES_PDF_BUCKET: ${self:custom.pdfBucketName}
     TRANSFER_RECEIPTS_BUCKET: ${self:custom.receiptsBucketName}
-    # Ruta de APRO IA (sobre APRO_IA_BASE_URL) que recibe los comprobantes.
-    # Vacía = envío apagado: se guardan y quedan pendientes.
-    APRO_IA_RECEIPTS_PATH: ${env:APRO_IA_RECEIPTS_PATH, ''}
+    # Endpoint de APRO IA que recibe los comprobantes y ambiente en uso (qa|prod).
+    # Sin URL para ese ambiente = envío apagado: se guardan y quedan pendientes.
+    # PENDIENTE: APRO aún no publica la URL de producción.
+    APRO_IA_RECEIPTS_ENV: ${env:APRO_IA_RECEIPTS_ENV, 'qa'}
+    APRO_IA_RECEIPTS_URL: ${env:APRO_IA_RECEIPTS_URL, ''}
+    APRO_IA_RECEIPTS_URL_QA: ${env:APRO_IA_RECEIPTS_URL_QA, 'https://webhook-qa.apro.cl/shopify/aproclick/proof-of-payment'}
     # URL del servicio de cotización de envíos (para calcular tarifas por ciudad).
     SHIPPING_API_URL: ${env:SHIPPING_API_URL, ''}
     # APRO IA (DMS externo): URL base y token Bearer para sincronizar cotizaciones y obtener PDF.
@@ -137,6 +140,9 @@ functions:
       - httpApi:
           path: /api/v1/quotes/transfer-receipts/{receipt_id}/confirm
           method: post
+      - httpApi:
+          path: /api/v1/quotes/transfer-receipts/{receipt_id}/file
+          method: get
       - httpApi:
           path: /api/v1/quotes/webhooks/apro-ia
           method: post

@@ -16,6 +16,7 @@ from botocore.exceptions import ClientError
 
 MAX_BYTES = 10 * 1024 * 1024
 _UPLOAD_TTL = 600
+_LINK_TTL = 300
 
 #: Tipos admitidos → (extensión, firma con que empieza el archivo).
 TIPOS: dict[str, tuple[str, bytes]] = {
@@ -67,6 +68,15 @@ def presigned_form(bucket_name: str, key: str, content_type: str) -> dict[str, A
             ["content-length-range", 1, MAX_BYTES],
         ],
         ExpiresIn=_UPLOAD_TTL,
+    )
+
+
+def download_url(bucket_name: str, key: str) -> str:
+    """URL prefirmada de corta duración, a la que redirigen los links estables."""
+    return s3().generate_presigned_url(
+        "get_object",
+        Params={"Bucket": bucket_name, "Key": key},
+        ExpiresIn=_LINK_TTL,
     )
 
 

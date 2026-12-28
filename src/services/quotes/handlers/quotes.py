@@ -23,7 +23,8 @@
 - ``GET/POST /api/v1/quotes/transfer-receipts`` y
   ``POST .../transfer-receipts/{id}/confirm`` — storefront (X-Api-Key +
   ``shopify_company_id``): comprobantes de los pedidos con transferencia
-  pendiente. Ver ``docs/Comprobantes APRO IA.md``.
+  pendiente. ``GET .../transfer-receipts/{id}/file?token=`` es el link que recibe
+  APRO IA (token HMAC); 302 al archivo. Ver ``docs/Comprobantes APRO IA.md``.
 - ``POST /api/v1/quotes/purchase-orders`` y ``POST .../purchase-orders/confirm`` —
   checkout (X-Api-Key + ``shopify_company_id``): orden de compra de un pedido
   con crédito. ``GET .../purchase-orders/file?key=&token=`` es el link que queda
@@ -350,6 +351,16 @@ def confirm_transfer_receipt(receipt_id: str):
     return _storefront_upload(
         lambda empresa, _: transfer_receipt_service.confirm_upload(empresa, receipt_id)
     )
+
+
+@app.get("/api/v1/quotes/transfer-receipts/<receipt_id>/file")
+@tracer.capture_method
+def download_transfer_receipt(receipt_id: str):
+    try:
+        url = transfer_receipt_service.file_redirect_url(receipt_id, _params().get("token"))
+    except transfer_receipt_service.ReceiptNotFoundError as e:
+        raise NotFoundError(str(e))
+    return Response(status_code=302, headers={"Location": url}, body="")
 
 
 # ---------------------------------------------------------------------------
