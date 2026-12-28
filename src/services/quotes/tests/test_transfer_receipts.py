@@ -19,10 +19,13 @@ from sqlalchemy.orm import Session
 from database.base import Base
 import database.models  # noqa: F401
 from database.models.company import Company
+from database.models.quote_request import QuoteRequest
 from database.models.shopify_order import ShopifyOrder
 from database.models.transfer_receipt import TransferReceipt
+from database.models.user import User
+from database.models.user_company import UserCompany
 from handlers import quotes as quotes_handler
-from services import apro_ia_client, quote_service, s3_uploads
+from services import apro_ia_client, quote_service, quote_timeline_service, s3_uploads
 from services import transfer_receipt_service as svc
 
 
@@ -69,6 +72,7 @@ def db(monkeypatch):
     monkeypatch.setattr(
         quote_service.draft_order_service, "mark_order_paid", lambda *a, **k: {}
     )
+    monkeypatch.setattr(svc, "encolar_comprobante_transferencia", lambda **k: None)
     monkeypatch.setenv("TRANSFER_RECEIPTS_BUCKET", "comprobantes")
     monkeypatch.setenv("QUOTES_PUBLIC_API_KEY", "clave")
     for var in ("APRO_IA_RECEIPTS_ENV", "APRO_IA_RECEIPTS_URL", "APRO_IA_RECEIPTS_URL_QA"):
@@ -261,6 +265,78 @@ def test_peticion_a_apro_ia(monkeypatch):
     assert (req.get_method(), req.full_url) == ("POST", "https://qa.test/proof")
     assert json.loads(req.data) == datos
     assert req.get_header("Authorization") == "Bearer token-qa"
+
+
+def test_avisa_una_vez_al_vendedor_de_cartera_y_a_los_admin(db, pedido, s3, monkeypatch):
+    avisos = []
+    monkeypatch.setattr(svc, "encolar_comprobante_transferencia", lambda **k: avisos.append(k))
+    with db() as s:
+        def usuario(email, rol, estado="ACTIVE"):
+            u = User(
+                id=uuid.uuid4(), cognito_sub=email, email=email, role=rol, status=estado,
+                given_name="N", family_name="A",
+            )
+            s.add(u)
+            return u
+
+        vendedor = usuario("vendedor@x.cl", "SALES")
+        usuario("otro@x.cl", "SALES")
+        usuario("admin@x.cl", "ADMIN")
+        usuario("inactivo@x.cl", "ADMIN", "DISABLED")
+        s.flush()
+        empresa = s.scalar(select(Company).where(Company.shopify_company_id == "100"))
+        s.add(UserCompany(user_id=vendedor.id, company_id=empresa.id))
+        s.commit()
+    rid = _subir(s3, pedido)
+    svc.confirm_upload("100", rid)
+    svc.confirm_upload("100", rid)
+    assert avisos == [{
+        "staff_emails": ["vendedor@x.cl", "admin@x.cl"], "company_name": "E100",
+        "order_name": "#1013", "order_id": pedido, "file_name": "pago.pdf", "total": "$11.900",
+    }]
+
+
+def test_si_falla_el_aviso_igual_se_guarda_y_se_envia(db, pedido, s3, envio_qa, monkeypatch):
+    def falla(*_):
+        raise RuntimeError("SQS")
+
+    monkeypatch.setattr(svc, "_avisar_equipo", falla)
+    rid = _subir(s3, pedido)
+    assert svc.confirm_upload("100", rid)["status"] == "RECIBIDO"
+    assert len(envio_qa) == 1
+
+
+def test_panel_ve_el_comprobante_en_la_cotizacion_y_el_cliente_no(
+    db, pedido, s3, envio_qa, monkeypatch
+):
+    monkeypatch.setattr(quote_service, "sync_completed_drafts", lambda *a: {})
+    monkeypatch.setattr(quote_service, "_estado_edicion_pedido", lambda *a: None)
+    monkeypatch.setattr(quote_timeline_service, "get_session", db)
+    with db() as s:
+        empresa = s.scalar(select(Company).where(Company.shopify_company_id == "100"))
+        quote = QuoteRequest(
+            id=uuid.uuid4(), company_id=empresa.id, shopify_company_id="100",
+            shop_domain="t", status="ACEPTADA", order_gid="gid://shopify/Order/672330961013",
+        )
+        s.add(quote)
+        s.commit()
+        qid = str(quote.id)
+    admin = {"id": str(uuid.uuid4()), "role": "ADMIN"}
+    assert quote_service.get_quote(qid, user=admin)["order"]["transfer_receipt"] is None
+
+    rid = _subir(s3, pedido)
+    svc.confirm_upload("100", rid)
+    visto = quote_service.get_quote(qid, user=admin)["order"]["transfer_receipt"]
+    assert (visto["id"], visto["status"]) == (rid, "RECIBIDO")
+    assert visto["apro_ia_sent_at"] and visto["file_url"] == envio_qa[0]["url_file"]
+    listado = quote_service.list_quotes(user=admin)["items"][0]
+    assert listado["order"]["transfer_receipt"] == visto
+    cliente = quote_service.get_quote(qid, shopify_company_id="100")
+    assert "transfer_receipt" not in cliente["order"]
+
+    hitos = quote_timeline_service.list_timeline(qid, user=admin)["items"]
+    subidos = [h for h in hitos if h["event_type"] == "transfer_receipt_uploaded"]
+    assert [h["metadata"]["file_name"] for h in subidos] == ["pago.pdf"]
 
 
 def test_webhook_resuelve_el_comprobante(db, pedido, s3):

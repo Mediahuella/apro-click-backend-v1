@@ -39,6 +39,7 @@ from database.models.company import Company  # noqa: E402
 from database.models.quote_request import QuoteRequest  # noqa: E402
 from database.models.shopify import ShopifyAppInstallation  # noqa: E402
 from database.models.shopify_order import ShopifyOrder  # noqa: E402
+from receipts import current_receipts, panel_receipt  # noqa: E402
 from shopify.billing_attributes import atributos_pedido  # noqa: E402
 from utils.shopify_graphql import graphql_call  # noqa: E402
 
@@ -852,7 +853,11 @@ def list_orders_for_user(
         # serían hasta 200 SELECT extra por request.
         q = q.options(selectinload(ShopifyOrder.company))
         rows = list(session.scalars(q).all())
-    return [r.to_dict() for r in rows]
+        comprobantes = current_receipts(session, [r.id for r in rows])
+        return [
+            {**r.to_dict(), "transfer_receipt": panel_receipt(comprobantes.get(r.id))}
+            for r in rows
+        ]
 
 
 def get_order_stats_for_user(user: dict[str, Any]) -> dict[str, Any]:
@@ -944,6 +949,9 @@ def get_order_for_user(user: dict[str, Any], order_id: str) -> dict[str, Any] | 
             return None
         data = row.to_dict()
         data["company"] = _company_block(row.company)
+        data["transfer_receipt"] = panel_receipt(
+            current_receipts(session, [row.id]).get(row.id)
+        )
         shop_domain = row.shop_domain
         shopify_oid = row.shopify_order_id
         missing_address = row.shipping_address is None

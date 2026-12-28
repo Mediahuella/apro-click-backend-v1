@@ -38,6 +38,7 @@ from notifications.ses_email import (  # noqa: E402
     notify_cotizacion_apro_ia_estado,
     notify_comentario_cotizacion,
     notify_comentario_interno_cotizacion,
+    notify_comprobante_transferencia,
     notify_cotizacion_lista,
     notify_new_request,
     notify_nueva_cotizacion,
@@ -117,6 +118,14 @@ _HANDLERS: dict[str, Any] = {
         quote_id=p["quote_id"],
         event=p["event"],
         status=p["status"],
+    ),
+    "comprobante_transferencia": lambda p: notify_comprobante_transferencia(
+        staff_emails=p["staff_emails"],
+        company_name=p["company_name"],
+        order_name=p["order_name"],
+        order_id=p["order_id"],
+        file_name=p["file_name"],
+        total=p.get("total"),
     ),
     "transferencia_estado": lambda p: notify_transferencia_estado(
         admin_emails=p["admin_emails"],

@@ -19,7 +19,7 @@ SERVICE_ROOT = Path(__file__).resolve().parent.parent
 SHARED_ROOT = SERVICE_ROOT / "shared"
 
 #: Paquetes que existen con el mismo nombre en varios servicios.
-_COLISIONAN = {"utils", "services", "handlers", "models", "database", "shopify"}
+_COLISIONAN = {"utils", "services", "handlers", "models", "database", "shopify", "receipts"}
 
 for mod in [m for m in sys.modules if m.split(".")[0] in _COLISIONAN]:
     del sys.modules[mod]

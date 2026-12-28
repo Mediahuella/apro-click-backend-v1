@@ -923,6 +923,50 @@ def notify_cotizacion_apro_ia_estado(
     _enviar(admin_emails, asunto, html)
 
 
+def notify_comprobante_transferencia(
+    staff_emails: list[str],
+    company_name: str,
+    order_name: str,
+    order_id: str,
+    file_name: str,
+    total: str | None = None,
+) -> None:
+    """Avisa al equipo que el cliente subió el comprobante de una transferencia.
+
+    No lleva el link directo al archivo: se abre sin sesión y un correo se
+    reenvía. El botón lleva al pedido en el panel, donde está el comprobante.
+    """
+    if not staff_emails:
+        return
+    asunto = f"Comprobante de transferencia: pedido {order_name} de {company_name}"
+    filas = [("Empresa", escape(company_name)), ("Pedido", escape(order_name))]
+    if total:
+        filas.append(("Total", escape(total)))
+    filas += [
+        ("Archivo", escape(file_name)),
+        ("Estado", _estado("Por validar", "pendiente")),
+    ]
+    contenido = (
+        _antetitulo("Aviso interno · Pagos")
+        + _titulo("Comprobante", "recibido", chico=True)
+        + _p(
+            f"{_b(company_name)} subió el comprobante de transferencia del pedido "
+            f"{_b(order_name)}. El pedido sigue {_b('pendiente de pago')} hasta que se "
+            "valide la transferencia."
+        )
+        + _datos(filas)
+        + _boton("Ver el comprobante en el panel", f"{ADMIN_PANEL_URL}/orders/{order_id}")
+    )
+    html = _correo(
+        asunto=asunto,
+        previa=f"{company_name} subió el comprobante del pedido {order_name}.",
+        contenido=contenido,
+        pie=PIE_EQUIPO,
+        aviso=("info", "Transferencia por validar"),
+    )
+    _enviar(staff_emails, asunto, html)
+
+
 def notify_transferencia_estado(
     admin_emails: list[str],
     company_name: str,

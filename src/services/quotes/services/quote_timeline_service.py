@@ -8,7 +8,8 @@ y queda ``edited_at``.
 El alta de la cotización no se guarda como hito: se deriva de
 ``quote_requests.created_at``, así también aparece en las cotizaciones
 anteriores a la migración ``037``. Lo mismo el pago confirmado
-(``transfer_paid_at``) cuando no hay un hito registrado que lo cubra.
+(``transfer_paid_at``) cuando no hay un hito registrado que lo cubra, y cada
+comprobante de transferencia que subió el cliente (``transfer_receipts``).
 
 El alcance (que el usuario pueda ver la cotización) lo valida el handler
 antes de llamar a este módulo.
@@ -25,6 +26,10 @@ from sqlalchemy import or_, select
 from database.engine import get_session  # noqa: E402
 from database.models.quote_request import QuoteRequest  # noqa: E402
 from database.models.shopify_order import ShopifyOrder  # noqa: E402
+from database.models.transfer_receipt import (  # noqa: E402
+    RECEIPT_SUBIENDO,
+    TransferReceipt,
+)
 from database.models.user import User  # noqa: E402
 from database.models.quote_timeline import (  # noqa: E402
     COMMENT_MAX_LENGTH,
@@ -155,6 +160,29 @@ def _hitos_derivados(
     return out
 
 
+def _hitos_comprobantes(
+    session, quote: QuoteRequest, pedido: ShopifyOrder
+) -> list[dict[str, Any]]:
+    out = []
+    for r in session.scalars(
+        select(TransferReceipt).where(
+            TransferReceipt.order_id == pedido.id,
+            TransferReceipt.status != RECEIPT_SUBIENDO,
+            TransferReceipt.uploaded_at.is_not(None),
+        )
+    ):
+        hito = _derivada(
+            quote,
+            "transfer_receipt_uploaded",
+            r.uploaded_at,
+            {"order_name": pedido.order_name or None, "file_name": r.file_name},
+        )
+        # Un pedido puede tener varios: el id de los derivados es por tipo.
+        hito["id"] = f"{hito['id']}:{r.id}"
+        out.append(hito)
+    return out
+
+
 def list_timeline(quote_id: str, *, user: dict[str, Any]) -> dict[str, Any]:
     qid = _uuid(quote_id, "Cotización no encontrada")
     user_id = str(user.get("id") or "") or None
@@ -179,6 +207,8 @@ def list_timeline(quote_id: str, *, user: dict[str, Any]) -> dict[str, Any]:
         items = _hitos_derivados(quote, registradas, pedido) + [
             _serializar(e, user_id) for e in registradas
         ]
+        if pedido is not None:
+            items += _hitos_comprobantes(session, quote, pedido)
     items.sort(key=lambda i: i["created_at"])
     return {"items": items}
 

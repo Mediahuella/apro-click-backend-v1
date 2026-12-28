@@ -62,6 +62,7 @@ from notifications.sqs_publisher import (  # noqa: E402
     encolar_pago_credito_cliente,
     encolar_transferencia_estado,
 )
+from receipts import current_receipts, panel_receipt  # noqa: E402
 from services import apro_ia_client  # noqa: E402
 from services import draft_order_service  # noqa: E402
 from services import order_edit_service  # noqa: E402
@@ -226,13 +227,19 @@ _PAYMENT_STATES = {
 
 
 def _attach_order(
-    session: Session, quotes: list[dict[str, Any]], desde_shopify: dict[str, dict] | None = None
+    session: Session,
+    quotes: list[dict[str, Any]],
+    desde_shopify: dict[str, dict] | None = None,
+    *,
+    panel: bool = False,
 ) -> None:
     """Agrega ``order`` (``{id, name, financial_status, payment_state}``) a las
     cotizaciones que ya son pedido.
 
     Fuente: ``shopify_orders`` (al día por los webhooks ``orders/*``); si el
     pedido aún no llegó ahí, lo que devolvió Shopify en ``sync_completed_drafts``.
+    Con ``panel`` suma ``transfer_receipt`` (comprobante de transferencia); al
+    cliente no se le expone.
     """
     desde_shopify = desde_shopify or {}
     ids = {
@@ -248,6 +255,9 @@ def _attach_order(
             select(ShopifyOrder).where(ShopifyOrder.shopify_order_id.in_(list(ids)))
         )
     }
+    comprobantes = (
+        current_receipts(session, [f.id for f in filas.values()]) if panel else {}
+    )
     for order_id, d in ids.items():
         fila = filas.get(order_id)
         fulfillment = None
@@ -275,6 +285,10 @@ def _attach_order(
             "is_pickup": is_pickup,
             "pickup_ready_at": pickup_ready_at,
         }
+        if panel:
+            d["order"]["transfer_receipt"] = panel_receipt(
+                comprobantes.get(fila.id) if fila is not None else None
+            )
 
 
 def _attach_seller(session: Session, quotes: list[dict[str, Any]]) -> None:
@@ -743,7 +757,7 @@ def list_quotes(
         items = [_enrich(r.to_dict()) for r in rows]
         _attach_seller(session, items)
         _attach_contact(session, items)
-        _attach_order(session, items, pedidos)
+        _attach_order(session, items, pedidos, panel=user is not None)
         if user is not None:
             _attach_comments(session, items)
         if pedidos:
@@ -789,7 +803,7 @@ def get_quote(
             data.update(edicion)
         _attach_seller(session, [data])
         _attach_contact(session, [data])
-        _attach_order(session, [data], pedidos)
+        _attach_order(session, [data], pedidos, panel=user is not None)
         if pedidos or (edicion or {}).get("_enlazadas"):
             session.commit()
         data.pop("_enlazadas", None)

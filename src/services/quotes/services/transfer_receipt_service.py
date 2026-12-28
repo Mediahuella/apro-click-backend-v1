@@ -8,7 +8,7 @@ Flujo (página «Comprobantes», extensión ``comprobantes-cliente``):
    para que el navegador suba el archivo directo (la Lambda no acepta más de
    6 MB por petición).
 3. ``confirm_upload``: comprueba que el archivo llegó y es lo que dice ser, lo
-   deja ``RECIBIDO`` e intenta enviarlo a APRO IA.
+   deja ``RECIBIDO``, avisa al equipo por correo e intenta enviarlo a APRO IA.
 
 A APRO IA se le envía un JSON con el pedido y un link estable al archivo
 (``file_redirect_url``), no el archivo. El envío es best-effort y va al ambiente
@@ -21,7 +21,6 @@ El resultado lo trae el webhook de transferencias (``apply_transfer_result``).
 """
 from __future__ import annotations
 
-import os
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -40,8 +39,10 @@ from database.models.transfer_receipt import (
     RECEIPT_SUBIENDO,
     TransferReceipt,
 )
+from database.models.user import User
+from notifications.sqs_publisher import encolar_comprobante_transferencia
+from receipts import current_receipts, receipt_file_url, verify_receipt_token
 from services import apro_ia_client, s3_uploads
-from utils.quotes_api_key import sign_receipt_token, verify_receipt_token
 
 logger = Logger()
 
@@ -92,17 +93,7 @@ def list_pending_orders(shopify_company_id: str) -> dict[str, Any]:
             )
             if o.is_bank_transfer
         ]
-        vigentes: dict[uuid.UUID, TransferReceipt] = {}
-        if orders:
-            for receipt in session.scalars(
-                select(TransferReceipt)
-                .where(
-                    TransferReceipt.order_id.in_([o.id for o in orders]),
-                    TransferReceipt.status != RECEIPT_SUBIENDO,
-                )
-                .order_by(TransferReceipt.uploaded_at)
-            ):
-                vigentes[receipt.order_id] = receipt
+        vigentes = current_receipts(session, [o.id for o in orders])
         return {
             "items": [
                 {
@@ -183,7 +174,14 @@ def confirm_upload(shopify_company_id: str, receipt_id: str) -> dict[str, Any]:
         payload = _receipt_payload(receipt) or {}
         session.commit()
 
-    # El comprobante ya está guardado: nada del envío debe fallarle al cliente.
+    # El comprobante ya está guardado: nada de lo que sigue debe fallarle al cliente.
+    try:
+        _avisar_equipo(payload["id"])
+    except Exception:
+        logger.exception(
+            "No se pudo avisar el comprobante al equipo",
+            extra={"receipt_id": payload["id"]},
+        )
     try:
         send_to_apro_ia(payload["id"])
     except Exception:
@@ -194,14 +192,57 @@ def confirm_upload(shopify_company_id: str, receipt_id: str) -> dict[str, Any]:
     return payload
 
 
+def _destinatarios(session: Session, company: Company | None) -> list[str]:
+    """Vendedor de la empresa (misma resolución que el panel) + administradores."""
+    # Import diferido: quote_service importa este módulo.
+    from services import quote_service
+
+    emails = quote_service._admin_emails(session, company)
+    if company is not None:
+        data: dict[str, Any] = {"company_id": str(company.id)}
+        quote_service._attach_seller(session, [data])
+        vendedor_id = (data.get("assigned_sales_user") or {}).get("id")
+        vendedor = session.get(User, uuid.UUID(str(vendedor_id))) if vendedor_id else None
+        if (
+            vendedor is not None
+            and vendedor.status == "ACTIVE"
+            and vendedor.email
+            and vendedor.email not in emails
+        ):
+            emails.insert(0, vendedor.email)
+    return emails
+
+
+def _avisar_equipo(receipt_id: str) -> None:
+    with get_session() as session:
+        receipt = session.get(TransferReceipt, _uuid(receipt_id))
+        if receipt is None:
+            return
+        order, company = receipt.order, receipt.order.company
+        emails = _destinatarios(session, company)
+        aviso = {
+            "staff_emails": emails,
+            "company_name": (company.name if company else None) or "Sin empresa",
+            "order_name": order.order_name or f"#{order.shopify_order_id}",
+            "order_id": str(order.id),
+            "file_name": receipt.file_name,
+            "total": (
+                f"${int(order.total_price):,}".replace(",", ".")
+                if order.total_price is not None
+                else None
+            ),
+        }
+    if emails:
+        encolar_comprobante_transferencia(**aviso)
+
+
 def _file_url(receipt_id: str) -> str:
-    token = sign_receipt_token(receipt_id)
-    base = (os.environ.get("QUOTES_PUBLIC_BASE_URL") or "").strip().rstrip("/")
-    if not token or not base:
+    url = receipt_file_url(receipt_id)
+    if not url:
         raise RuntimeError(
             "Faltan QUOTES_PDF_LINK_SECRET o QUOTES_PUBLIC_BASE_URL en el entorno"
         )
-    return f"{base}/api/v1/quotes/transfer-receipts/{receipt_id}/file?token={token}"
+    return url
 
 
 def file_redirect_url(receipt_id: str, token: str | None) -> str:

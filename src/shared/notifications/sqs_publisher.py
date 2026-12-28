@@ -229,6 +229,28 @@ def encolar_cotizacion_apro_ia_estado(
     )
 
 
+def encolar_comprobante_transferencia(
+    staff_emails: list[str],
+    company_name: str,
+    order_name: str,
+    order_id: str,
+    file_name: str,
+    total: str | None = None,
+) -> None:
+    """Encola el aviso al equipo de que un cliente subió un comprobante."""
+    _encolar(
+        "comprobante_transferencia",
+        {
+            "staff_emails": staff_emails,
+            "company_name": company_name,
+            "order_name": order_name,
+            "order_id": order_id,
+            "file_name": file_name,
+            "total": total,
+        },
+    )
+
+
 def encolar_transferencia_estado(
     admin_emails: list[str],
     company_name: str,
