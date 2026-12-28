@@ -66,6 +66,7 @@ from services import apro_ia_client  # noqa: E402
 from services import draft_order_service  # noqa: E402
 from services import order_edit_service  # noqa: E402
 from services import quote_pdf_service  # noqa: E402
+from services import transfer_receipt_service  # noqa: E402
 from utils.cognito_quote_access import (  # noqa: E402
     accessible_company_uuids,
     is_platform_admin,
@@ -1737,7 +1738,19 @@ def handle_apro_ia_transfer_webhook(
         order_gid: str = target["order_gid"]
         shop_domain: str = target["shop_domain"]
 
+        # Antes de la guarda de idempotencia: un segundo rechazo con el mismo
+        # estado no cambia la cotización, pero sí puede resolver el comprobante
+        # nuevo que subió el cliente.
+        if payment_method == PAYMENT_METHOD_TRANSFER:
+            transfer_receipt_service.apply_transfer_result(
+                session,
+                order_gid,
+                aprobado=estado == TRANSFER_STATUS_APROBADA,
+                transfer_folio=transfer_folio,
+            )
+
         if quote is not None and _transferencia_ya_aplicada(quote, raw_status, estado):
+            session.commit()
             return {
                 "received": True,
                 "matched": True,

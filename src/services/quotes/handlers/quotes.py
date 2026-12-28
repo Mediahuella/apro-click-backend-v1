@@ -20,6 +20,14 @@
   un comentario solo lo edita su autor y no se borra. Mismo alcance por empresa.
 - ``POST /api/v1/quotes/{id}/comment/send`` — envía por correo al cliente el
   comentario para el cliente (``{message}``); queda como hito en la línea de tiempo.
+- ``GET/POST /api/v1/quotes/transfer-receipts`` y
+  ``POST .../transfer-receipts/{id}/confirm`` — storefront (X-Api-Key +
+  ``shopify_company_id``): comprobantes de los pedidos con transferencia
+  pendiente. Ver ``docs/Comprobantes APRO IA.md``.
+- ``POST /api/v1/quotes/purchase-orders`` y ``POST .../purchase-orders/confirm`` —
+  checkout (X-Api-Key + ``shopify_company_id``): orden de compra de un pedido
+  con crédito. ``GET .../purchase-orders/file?key=&token=`` es el link que queda
+  en el pedido (token HMAC); 302 al archivo.
 - ``POST /api/v1/quotes/webhooks/apro-ia`` — webhook del DMS externo APRO IA
   (header ``x-api-key``); sincroniza ``apro_ia_status`` y avisa a SALES en
   aprobación/rechazo. Ver ``docs/Webhook eventos.md``.
@@ -68,8 +76,10 @@ for path in possible_shared_paths:
 
 from services import apro_ia_client  # noqa: E402
 from services import dashboard_service  # noqa: E402
+from services import purchase_order_service  # noqa: E402
 from services import quote_service  # noqa: E402
 from services import quote_timeline_service  # noqa: E402
+from services import transfer_receipt_service  # noqa: E402
 from database.models.quote_request import QUOTE_SOURCES  # noqa: E402
 from database.models.quote_timeline import set_timeline_actor  # noqa: E402
 from utils.cognito_quote_access import (  # noqa: E402
@@ -286,6 +296,88 @@ def apro_ia_webhook_qa():
     return _procesar_webhook_apro_ia(
         "eventos-qa", quote_service.handle_apro_ia_webhook, apro_ia_client.ENV_QA
     )
+
+
+# ---------------------------------------------------------------------------
+# Comprobantes de transferencia (storefront, cuenta de cliente)
+# ---------------------------------------------------------------------------
+def _storefront_upload(accion):
+    """Tronco común de subidas del cliente: API key, body y empresa B2B."""
+    try:
+        require_quotes_api_key(_headers_dict())
+        es_get = app.current_event.http_method == "GET"
+        datos = _params() if es_get else app.current_event.json_body
+        if not isinstance(datos, dict):
+            raise BadRequestError("Body inválido")
+        shopify_company_id = str(datos.get("shopify_company_id") or "").strip()
+        if not shopify_company_id:
+            raise BadRequestError("shopify_company_id es obligatorio")
+        data = accion(shopify_company_id, datos)
+        return {"statusCode": 200, "message": "OK", "data": data}
+    except PermissionError as e:
+        raise UnauthorizedError(str(e))
+    except (
+        transfer_receipt_service.ReceiptNotFoundError,
+        purchase_order_service.PurchaseOrderNotFoundError,
+    ) as e:
+        raise NotFoundError(str(e))
+    except ValueError as e:
+        raise BadRequestError(str(e))
+    except BadRequestError:
+        raise
+    except Exception:
+        logger.exception("Error en la subida de un archivo del cliente")
+        raise InternalServerError("Error procesando el archivo")
+
+
+@app.get("/api/v1/quotes/transfer-receipts")
+@tracer.capture_method
+def list_transfer_receipts():
+    return _storefront_upload(
+        lambda empresa, _: transfer_receipt_service.list_pending_orders(empresa)
+    )
+
+
+@app.post("/api/v1/quotes/transfer-receipts")
+@tracer.capture_method
+def create_transfer_receipt():
+    return _storefront_upload(transfer_receipt_service.create_upload)
+
+
+@app.post("/api/v1/quotes/transfer-receipts/<receipt_id>/confirm")
+@tracer.capture_method
+def confirm_transfer_receipt(receipt_id: str):
+    return _storefront_upload(
+        lambda empresa, _: transfer_receipt_service.confirm_upload(empresa, receipt_id)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Orden de compra de pedidos con crédito (checkout)
+# ---------------------------------------------------------------------------
+@app.post("/api/v1/quotes/purchase-orders")
+@tracer.capture_method
+def create_purchase_order_upload():
+    return _storefront_upload(purchase_order_service.create_upload)
+
+
+@app.post("/api/v1/quotes/purchase-orders/confirm")
+@tracer.capture_method
+def confirm_purchase_order_upload():
+    return _storefront_upload(purchase_order_service.confirm_upload)
+
+
+@app.get("/api/v1/quotes/purchase-orders/file")
+@tracer.capture_method
+def download_purchase_order():
+    params = _params()
+    try:
+        url = purchase_order_service.file_redirect_url(
+            str(params.get("key") or ""), params.get("token")
+        )
+    except purchase_order_service.PurchaseOrderNotFoundError as e:
+        raise NotFoundError(str(e))
+    return Response(status_code=302, headers={"Location": url}, body="")
 
 
 # ---------------------------------------------------------------------------

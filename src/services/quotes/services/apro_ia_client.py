@@ -5,6 +5,8 @@ Endpoints:
   GET    /quotation/aproclick/{folio}      — obtener cotización
   PATCH  /quotation/aproclick/{folio}      — editar productos / comentario
   GET    /quotation/aproclick/download/{folio} — descargar PDF (bytes)
+  POST   {APRO_IA_RECEIPTS_PATH}           — comprobante de transferencia
+                                             (contrato propuesto, sin confirmar)
 
 Observaciones del ambiente QA (verificadas con pruebas reales):
   - La creación responde HTTP 201, no 200.
@@ -19,6 +21,7 @@ import json
 import os
 import urllib.error
 import urllib.request
+import uuid
 from typing import Any
 
 from aws_lambda_powertools import Logger
@@ -89,11 +92,23 @@ def _request(
     Para respuestas application/pdf devuelve (status, bytes).
     Lanza RuntimeError en errores HTTP o de red.
     """
-    url = f"{_base_url(env)}{path}"
     data = json.dumps(body).encode() if body is not None else None
+    return _enviar(method, path, data, "application/json", timeout=timeout, env=env)
+
+
+def _enviar(
+    method: str,
+    path: str,
+    data: bytes | None,
+    content_type: str,
+    *,
+    timeout: int,
+    env: str,
+) -> tuple[int, Any]:
+    url = f"{_base_url(env)}{path}"
     headers = {
         "Authorization": f"Bearer {_token(env)}",
-        "Content-Type": "application/json",
+        "Content-Type": content_type,
     }
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
@@ -287,3 +302,63 @@ def build_productos(
             name = f"{SHIPPING_NAME} - {title}" if title else SHIPPING_NAME
             result.append(_producto(shipping_sku(), name, price, 1))
     return result
+
+
+# ---------------------------------------------------------------------------
+# Comprobantes de transferencia
+# ---------------------------------------------------------------------------
+def _receipts_path() -> str:
+    return (os.environ.get("APRO_IA_RECEIPTS_PATH") or "").strip()
+
+
+def comprobantes_habilitados() -> bool:
+    """El envío está apagado hasta que APRO IA entregue su endpoint."""
+    return bool(_receipts_path())
+
+
+def enviar_comprobante(
+    *,
+    contenido: bytes,
+    file_name: str,
+    content_type: str,
+    order: str,
+    rut: str,
+    amount: str,
+    receipt_id: str,
+) -> None:
+    """Envía el comprobante de transferencia de un pedido (multipart).
+
+    **Contrato propuesto por nosotros** (``docs/Comprobantes APRO IA.md``), aún
+    sin confirmar: si APRO IA define otro, lo único que cambia es esta función.
+    """
+    boundary = uuid.uuid4().hex
+    partes = b"".join(
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{campo}"\r\n\r\n{valor}\r\n'
+        ).encode()
+        for campo, valor in (
+            ("order", order),
+            ("rut", rut),
+            ("amount", amount),
+            ("receipt_id", receipt_id),
+        )
+    )
+    data = (
+        partes
+        + (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{file_name}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n"
+        ).encode()
+        + contenido
+        + f"\r\n--{boundary}--\r\n".encode()
+    )
+    _enviar(
+        "POST",
+        _receipts_path(),
+        data,
+        f"multipart/form-data; boundary={boundary}",
+        timeout=15,
+        env=ENV_PROD,
+    )

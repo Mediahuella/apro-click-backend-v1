@@ -94,3 +94,21 @@ def verify_pay_token(quote_id: str, token: str | None) -> bool:
     if not expected or not token:
         return False
     return hmac.compare_digest(expected, token.strip())
+
+
+def sign_purchase_order_token(key: str) -> str:
+    """Token HMAC-SHA256 del link a la orden de compra (ruta del archivo en S3)."""
+    secret = _link_secret()
+    if not secret:
+        return ""
+    return hmac.new(
+        secret.encode("utf-8"), f"oc:{key}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+def verify_purchase_order_token(key: str, token: str | None) -> bool:
+    """Compara en tiempo constante el token de la orden de compra."""
+    expected = sign_purchase_order_token(key)
+    if not expected or not token:
+        return False
+    return hmac.compare_digest(expected.encode(), token.strip().encode())

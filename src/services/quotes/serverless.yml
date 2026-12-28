@@ -8,6 +8,9 @@ custom:
   pythonRequirements: ${file(../../serverless.pythonRequirements.yml):pythonRequirements}
   # Bucket privado donde se guardan los PDF de las cotizaciones.
   pdfBucketName: apro-click-${self:provider.stage}-quotes-pdf
+  # Bucket privado con lo que suben los clientes: comprobantes de transferencia y
+  # órdenes de compra (prefijo `oc/`).
+  receiptsBucketName: apro-click-${self:provider.stage}-transfer-receipts
 
 package: ${file(../../serverless.package.yml):package}
 
@@ -37,6 +40,10 @@ provider:
     # Base URL pública del API (para construir el link del PDF en el email).
     QUOTES_PUBLIC_BASE_URL: ${env:QUOTES_PUBLIC_BASE_URL, ''}
     QUOTES_PDF_BUCKET: ${self:custom.pdfBucketName}
+    TRANSFER_RECEIPTS_BUCKET: ${self:custom.receiptsBucketName}
+    # Ruta de APRO IA (sobre APRO_IA_BASE_URL) que recibe los comprobantes.
+    # Vacía = envío apagado: se guardan y quedan pendientes.
+    APRO_IA_RECEIPTS_PATH: ${env:APRO_IA_RECEIPTS_PATH, ''}
     # URL del servicio de cotización de envíos (para calcular tarifas por ciudad).
     SHIPPING_API_URL: ${env:SHIPPING_API_URL, ''}
     # APRO IA (DMS externo): URL base y token Bearer para sincronizar cotizaciones y obtener PDF.
@@ -82,6 +89,7 @@ provider:
             - s3:GetObject
           Resource:
             - !Sub arn:aws:s3:::${self:custom.pdfBucketName}/*
+            - !Sub arn:aws:s3:::${self:custom.receiptsBucketName}/*
         - Effect: Allow
           Action:
             - sqs:SendMessage
@@ -109,6 +117,26 @@ functions:
       - httpApi:
           path: /api/v1/quotes/dashboard
           method: get
+      # Orden de compra de pedidos con crédito (checkout).
+      - httpApi:
+          path: /api/v1/quotes/purchase-orders
+          method: post
+      - httpApi:
+          path: /api/v1/quotes/purchase-orders/confirm
+          method: post
+      - httpApi:
+          path: /api/v1/quotes/purchase-orders/file
+          method: get
+      # Comprobantes de transferencia (cuenta de cliente).
+      - httpApi:
+          path: /api/v1/quotes/transfer-receipts
+          method: get
+      - httpApi:
+          path: /api/v1/quotes/transfer-receipts
+          method: post
+      - httpApi:
+          path: /api/v1/quotes/transfer-receipts/{receipt_id}/confirm
+          method: post
       - httpApi:
           path: /api/v1/quotes/webhooks/apro-ia
           method: post
@@ -194,6 +222,28 @@ resources:
             - Id: ExpireOldQuotePdfs
               Status: Enabled
               ExpirationInDays: 365
+
+    TransferReceiptsBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: ${self:custom.receiptsBucketName}
+        PublicAccessBlockConfiguration:
+          BlockPublicAcls: true
+          BlockPublicPolicy: true
+          IgnorePublicAcls: true
+          RestrictPublicBuckets: true
+        BucketEncryption:
+          ServerSideEncryptionConfiguration:
+            - ServerSideEncryptionByDefault:
+                SSEAlgorithm: AES256
+        # La extensión sube el archivo desde el navegador con un formulario
+        # prefirmado; el origen es el sandbox de Shopify, que no es fijo.
+        CorsConfiguration:
+          CorsRules:
+            - AllowedOrigins: ['*']
+              AllowedMethods: [POST]
+              AllowedHeaders: ['*']
+              MaxAge: 3000
 
   Outputs:
     QuotesPdfBucketName:

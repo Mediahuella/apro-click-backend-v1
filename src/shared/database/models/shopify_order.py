@@ -161,6 +161,14 @@ class ShopifyOrder(Base, TimestampMixin, DictMixin):
         "User", foreign_keys=[last_intervened_by_user_id]
     )
 
+    @property
+    def is_bank_transfer(self) -> bool:
+        """``True`` si el pedido se paga con transferencia bancaria."""
+        gateways = self.payment_gateway_names
+        return isinstance(gateways, list) and any(
+            str(g).strip().lower() == BANK_TRANSFER_GATEWAY for g in gateways if g
+        )
+
     def to_dict(self) -> dict[str, Any]:
         data = super().to_dict()
         for k, v in list(data.items()):
@@ -188,9 +196,7 @@ class ShopifyOrder(Base, TimestampMixin, DictMixin):
         gateways = [str(g) for g in gateways if g] if isinstance(gateways, list) else []
         data["payment_gateway_names"] = gateways
         # La UI no debería tener que conocer el nombre interno del gateway.
-        data["is_bank_transfer"] = any(
-            g.strip().lower() == BANK_TRANSFER_GATEWAY for g in gateways
-        )
+        data["is_bank_transfer"] = self.is_bank_transfer
 
         # Nombre de la empresa CRM: sin esto el frontend tiene que cruzar el UUID
         # contra su propio listado de empresas, que viene paginado y deja pedidos

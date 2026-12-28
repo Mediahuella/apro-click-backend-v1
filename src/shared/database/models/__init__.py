@@ -18,6 +18,7 @@ from database.models.price_list import (
 )
 from database.models.quote_request import QuoteRequest, QuoteRequestLine
 from database.models.quote_timeline import QuoteTimelineEntry
+from database.models.transfer_receipt import TransferReceipt
 
 __all__ = [
     "Company",
@@ -37,4 +38,5 @@ __all__ = [
     "QuoteRequest",
     "QuoteRequestLine",
     "QuoteTimelineEntry",
+    "TransferReceipt",
 ]

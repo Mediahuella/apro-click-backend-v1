@@ -353,6 +353,25 @@ def _billing_attributes_missing(
     ]
 
 
+def _purchase_order_attribute(order: dict[str, Any]) -> list[dict[str, str]]:
+    """Atributo ``OC`` de un pedido con crédito, desde el campo nativo de Shopify.
+
+    El cliente escribe el número en el campo «Número de orden de compra» del
+    checkout (``po_number``) y la extensión ``orden-compra`` adjunta el archivo
+    como ``OC Archivo``. APRO IA lee ambos como atributos del pedido, así que
+    aquí se copia el número. Solo en pedidos con archivo: el resto no cambia.
+    """
+    attrs = _note_attributes(order)
+    numero = str(order.get("po_number") or "").strip()
+    if (
+        not numero
+        or not str(attrs.get("OC Archivo") or "").strip()
+        or str(attrs.get("OC") or "").strip()
+    ):
+        return []
+    return [{"key": "OC", "value": numero}]
+
+
 def _add_billing_attributes(
     shop_domain: str,
     access_token: str,
@@ -401,7 +420,7 @@ def _add_billing_attributes(
                 extra={
                     "order_gid": order_gid,
                     "order_name": order.get("name"),
-                    "faltaban": _billing_attributes_missing(order, billing),
+                    "agregados": [k for k in nuevos if not str(existentes.get(k) or "").strip()],
                 },
             )
     except Exception:  # noqa: BLE001 — best-effort
@@ -723,6 +742,10 @@ def upsert_from_shopify_payload(
             )
             if not _billing_attributes_missing(order, billing):
                 billing = []
+        # En la misma escritura que la facturación: `orderUpdate` reemplaza la
+        # lista completa y dos llamadas seguidas se pisarían.
+        billing = billing + _purchase_order_attribute(order)
+        if billing and inst and (inst.shopify_access_token or "").strip():
             billing_with = (inst.shop_domain, inst.shopify_access_token.strip())
         # Cierre del ciclo de cotización (best-effort) si el pedido viene de un draft.
         _close_quote_for_order(

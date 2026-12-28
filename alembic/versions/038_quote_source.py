@@ -3,7 +3,7 @@
 Distingue las cotizaciones que el cliente pidió en el sitio web (bloque del
 carrito, ``CARRITO``) de las que llegaron directo desde APRO IA (webhook
 ``quotation.created``, ``APRO_IA``). ``VAMBEE_IA`` queda reservado para el
-webhook del chat de Vambee, cuya migración (``039``) agrega solo
+webhook del chat de Vambee, cuya migración (``040``) agrega solo
 ``external_id`` y ``shopify_orders.source_tag``.
 
 Las filas existentes creadas desde APRO IA se reconocen porque no tienen

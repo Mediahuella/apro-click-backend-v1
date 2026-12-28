@@ -1,0 +1,286 @@
+"""Comprobantes de transferencia que el cliente sube desde su cuenta.
+
+Flujo (página «Comprobantes», extensión ``comprobantes-cliente``):
+
+1. ``list_pending_orders``: pedidos de la empresa pagados con transferencia que
+   siguen pendientes, cada uno con su comprobante vigente.
+2. ``create_upload``: valida el pedido y entrega un formulario prefirmado de S3
+   para que el navegador suba el archivo directo (la Lambda no acepta más de
+   6 MB por petición).
+3. ``confirm_upload``: comprueba que el archivo llegó y es lo que dice ser, lo
+   deja ``RECIBIDO`` e intenta enviarlo a APRO IA.
+
+El envío a APRO IA es best-effort y está **apagado** mientras no exista
+``APRO_IA_RECEIPTS_PATH``: los comprobantes quedan con ``apro_ia_sent_at``
+nulo y ``scripts/enviar_comprobantes_pendientes.py`` los envía después.
+
+El resultado lo trae el webhook de transferencias (``apply_transfer_result``).
+"""
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from aws_lambda_powertools import Logger
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from database.engine import get_session
+from database.models.company import Company
+from database.models.shopify_order import ShopifyOrder
+from database.models.transfer_receipt import (
+    RECEIPT_APROBADO,
+    RECEIPT_RECHAZADO,
+    RECEIPT_RECIBIDO,
+    RECEIPT_SUBIENDO,
+    TransferReceipt,
+)
+from services import apro_ia_client, s3_uploads
+
+logger = Logger()
+
+#: Tope de subidas por pedido: el endpoint es público (``X-Api-Key``).
+MAX_UPLOADS_PER_ORDER = 10
+
+
+class ReceiptNotFoundError(LookupError):
+    """El pedido o el comprobante no existe, o es de otra empresa."""
+
+
+def _uuid(value: Any) -> uuid.UUID:
+    try:
+        return uuid.UUID(str(value))
+    except ValueError as e:
+        raise ReceiptNotFoundError("Comprobante o pedido no encontrado") from e
+
+
+def _receipt_payload(receipt: TransferReceipt | None) -> dict[str, Any] | None:
+    """Lo que ve el cliente: nada de S3 ni de errores internos."""
+    if receipt is None:
+        return None
+    return {
+        "id": str(receipt.id),
+        "status": receipt.status,
+        "file_name": receipt.file_name,
+        "uploaded_at": receipt.uploaded_at.isoformat() if receipt.uploaded_at else None,
+    }
+
+
+def _orders_query(shopify_company_id: str):
+    return (
+        select(ShopifyOrder)
+        .join(Company, Company.id == ShopifyOrder.company_id)
+        .where(
+            Company.shopify_company_id == shopify_company_id,
+            ShopifyOrder.financial_status == "pending",
+        )
+    )
+
+
+def list_pending_orders(shopify_company_id: str) -> dict[str, Any]:
+    with get_session() as session:
+        orders = [
+            o
+            for o in session.scalars(
+                _orders_query(shopify_company_id).order_by(ShopifyOrder.created_at.desc())
+            )
+            if o.is_bank_transfer
+        ]
+        vigentes: dict[uuid.UUID, TransferReceipt] = {}
+        if orders:
+            for receipt in session.scalars(
+                select(TransferReceipt)
+                .where(
+                    TransferReceipt.order_id.in_([o.id for o in orders]),
+                    TransferReceipt.status != RECEIPT_SUBIENDO,
+                )
+                .order_by(TransferReceipt.uploaded_at)
+            ):
+                vigentes[receipt.order_id] = receipt
+        return {
+            "items": [
+                {
+                    "id": str(o.id),
+                    "shopify_order_id": o.shopify_order_id,
+                    "order_name": o.order_name,
+                    "created_at": o.created_at.isoformat() if o.created_at else None,
+                    "total_price": str(o.total_price) if o.total_price is not None else None,
+                    "receipt": _receipt_payload(vigentes.get(o.id)),
+                }
+                for o in orders
+            ]
+        }
+
+
+def create_upload(shopify_company_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    content_type = s3_uploads.content_type_valido(body.get("content_type"))
+    bucket = s3_uploads.bucket()
+
+    with get_session() as session:
+        order = session.scalar(
+            _orders_query(shopify_company_id).where(
+                ShopifyOrder.id == _uuid(body.get("order_id"))
+            )
+        )
+        if order is None or not order.is_bank_transfer:
+            raise ReceiptNotFoundError(
+                "El pedido no existe o ya no está pendiente de transferencia"
+            )
+        subidas = session.scalar(
+            select(func.count())
+            .select_from(TransferReceipt)
+            .where(TransferReceipt.order_id == order.id)
+        )
+        if (subidas or 0) >= MAX_UPLOADS_PER_ORDER:
+            raise ValueError(
+                "Este pedido alcanzó el máximo de comprobantes. Contacta a tu vendedor."
+            )
+        receipt = TransferReceipt(
+            id=uuid.uuid4(),
+            order_id=order.id,
+            status=RECEIPT_SUBIENDO,
+            file_name=s3_uploads.clean_file_name(body.get("file_name"), "comprobante"),
+            content_type=content_type,
+            s3_bucket=bucket,
+            s3_key="",
+        )
+        receipt.s3_key = f"{order.id}/{receipt.id}.{s3_uploads.TIPOS[content_type][0]}"
+        upload = s3_uploads.presigned_form(bucket, receipt.s3_key, content_type)
+        session.add(receipt)
+        receipt_id = str(receipt.id)
+        session.commit()
+    return {"id": receipt_id, "upload": upload}
+
+
+def confirm_upload(shopify_company_id: str, receipt_id: str) -> dict[str, Any]:
+    with get_session() as session:
+        receipt = session.scalar(
+            select(TransferReceipt)
+            .join(ShopifyOrder, ShopifyOrder.id == TransferReceipt.order_id)
+            .join(Company, Company.id == ShopifyOrder.company_id)
+            .where(
+                TransferReceipt.id == _uuid(receipt_id),
+                Company.shopify_company_id == shopify_company_id,
+            )
+        )
+        if receipt is None:
+            raise ReceiptNotFoundError("Comprobante no encontrado")
+        # Un reintento del navegador no vuelve a enviar el archivo a APRO IA.
+        if receipt.status != RECEIPT_SUBIENDO:
+            return _receipt_payload(receipt) or {}
+
+        receipt.size_bytes = s3_uploads.verify_upload(
+            receipt.s3_bucket, receipt.s3_key, receipt.content_type
+        )
+        receipt.status = RECEIPT_RECIBIDO
+        receipt.uploaded_at = datetime.now(timezone.utc)
+        payload = _receipt_payload(receipt) or {}
+        session.commit()
+
+    # El comprobante ya está guardado: nada del envío debe fallarle al cliente.
+    try:
+        send_to_apro_ia(payload["id"])
+    except Exception:
+        logger.exception(
+            "No se pudo procesar el envío del comprobante a APRO IA",
+            extra={"receipt_id": payload["id"]},
+        )
+    return payload
+
+
+def send_to_apro_ia(receipt_id: str) -> bool:
+    """Envía el comprobante a APRO IA. ``False`` si no se envió.
+
+    La sesión se cierra antes de llamar a S3 y APRO IA: el pool tiene una sola
+    conexión y no conviene retenerla durante la red.
+    """
+    if not apro_ia_client.comprobantes_habilitados():
+        logger.info(
+            "Comprobante guardado; envío a APRO IA apagado",
+            extra={"receipt_id": receipt_id},
+        )
+        return False
+
+    with get_session() as session:
+        receipt = session.get(TransferReceipt, _uuid(receipt_id))
+        if (
+            receipt is None
+            or receipt.status != RECEIPT_RECIBIDO
+            or receipt.apro_ia_sent_at is not None
+        ):
+            return False
+        order = receipt.order
+        bucket, key = receipt.s3_bucket, receipt.s3_key
+        datos = {
+            "receipt_id": str(receipt.id),
+            "order": (order.order_name or "").lstrip("#"),
+            "rut": (order.company.billing_rut if order.company else None) or "",
+            "amount": str(int(order.total_price)) if order.total_price is not None else "",
+            "file_name": receipt.file_name,
+            "content_type": receipt.content_type,
+        }
+
+    error: str | None = None
+    try:
+        contenido = s3_uploads.s3().get_object(Bucket=bucket, Key=key)["Body"].read()
+        apro_ia_client.enviar_comprobante(contenido=contenido, **datos)
+    except Exception as e:  # noqa: BLE001 — se guarda y se reintenta con el script
+        logger.exception(
+            "Error enviando comprobante a APRO IA", extra={"receipt_id": receipt_id}
+        )
+        error = str(e)[:1000]
+
+    with get_session() as session:
+        receipt = session.get(TransferReceipt, _uuid(receipt_id))
+        if receipt is not None:
+            receipt.apro_ia_error = error
+            if error is None:
+                receipt.apro_ia_sent_at = datetime.now(timezone.utc)
+            session.commit()
+    return error is None
+
+
+def pending_receipt_ids(session: Session) -> list[str]:
+    """Vigentes sin entregar a APRO IA (los reemplazados no se envían)."""
+    vigentes: dict[uuid.UUID, TransferReceipt] = {}
+    for receipt in session.scalars(
+        select(TransferReceipt)
+        .where(TransferReceipt.status != RECEIPT_SUBIENDO)
+        .order_by(TransferReceipt.uploaded_at)
+    ):
+        vigentes[receipt.order_id] = receipt
+    return [
+        str(r.id)
+        for r in vigentes.values()
+        if r.status == RECEIPT_RECIBIDO and r.apro_ia_sent_at is None
+    ]
+
+
+def apply_transfer_result(
+    session: Session, order_gid: str, *, aprobado: bool, transfer_folio: str
+) -> None:
+    """Refleja en el comprobante el resultado que avisó APRO IA (sin commit).
+
+    Si el folio ya resolvió un comprobante de este pedido, el aviso es un
+    reenvío: no debe rechazar el comprobante nuevo que el cliente subió después.
+    """
+    shopify_order_id = str(order_gid or "").rsplit("/", 1)[-1]
+    if not shopify_order_id:
+        return
+    recibidos = list(
+        session.scalars(
+            select(TransferReceipt)
+            .join(ShopifyOrder, ShopifyOrder.id == TransferReceipt.order_id)
+            .where(ShopifyOrder.shopify_order_id == shopify_order_id)
+        )
+    )
+    estado = RECEIPT_APROBADO if aprobado else RECEIPT_RECHAZADO
+    if transfer_folio and any(
+        r.transfer_folio == transfer_folio and r.status == estado for r in recibidos
+    ):
+        return
+    for receipt in recibidos:
+        if receipt.status == RECEIPT_RECIBIDO:
+            receipt.status = estado
+            receipt.transfer_folio = transfer_folio or None
