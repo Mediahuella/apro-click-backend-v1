@@ -78,3 +78,8 @@ infra/terraform.tfvars
 notas
 # Registro de envíos de campañas de email (contiene emails de clientes)
 campana_*_enviados.csv
+
+# Excel: no se versionan (suelen traer datos de clientes)
+*.xlsx
+*.xls
+*.xlsm
