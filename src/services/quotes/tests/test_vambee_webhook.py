@@ -395,3 +395,75 @@ def test_atributos_de_facturacion_conservan_el_origen(monkeypatch):
     assert enviados["input"]["customAttributes"] == [
         {"key": "Rut", "value": "1-9"}, {"key": "Origen", "value": "Vambee IA"},
     ]
+
+
+# ---------------------------------------------------------------------------
+# Consulta de precios
+# ---------------------------------------------------------------------------
+def _nodo(sku, precio, stock="5", **product):
+    return {
+        "id": "gid://shopify/ProductVariant/1", "sku": sku, "displayName": sku,
+        "product": {"status": "ACTIVE", "publishedInContext": True, **product},
+        "contextualPricing": {"price": {"amount": precio, "currencyCode": "CLP"}},
+        "stock": {"value": stock},
+    }
+
+
+@pytest.fixture()
+def shopify_precios(monkeypatch):
+    llamadas: list[dict] = []
+
+    def _graphql(shop, token, query, variables, **kw):
+        llamadas.append(variables)
+        return {"productVariants": {"nodes": [
+            _nodo("SKU-1", "14391.0"),
+            _nodo("SKU-2", "765.0", stock="0"),
+            _nodo("SKU-3", "100.0", publishedInContext=False),
+            _nodo("SKU-10", "1.0"),
+        ]}}
+
+    monkeypatch.setattr(draft_order_service, "graphql_call", _graphql)
+    monkeypatch.setattr(
+        draft_order_service, "first_location_for_company",
+        lambda shop, token, company: f"loc-{company}",
+    )
+    return llamadas
+
+
+def test_precios_de_la_lista_del_cliente(entorno, shopify_precios):
+    status, data = vambee_service.consultar_precios(
+        {"customer_id": CUSTOMER, "skus": ["sku-1", "SKU-1", "SKU-2", "SKU-3", "NADA"]}
+    )
+    assert status == 200 and data["tax_included"] is False
+    assert [(p["sku"], p["net_price"], p["stock"], p["on_demand"]) for p in data["prices"]] == [
+        ("SKU-1", "14391", 5, False), ("SKU-2", "765", 0, True),
+    ]
+    # No publicado en su catálogo = no disponible para la empresa.
+    assert data["not_found"] == ["SKU-3", "NADA"]
+    assert shopify_precios[0]["context"] == {"companyLocationId": f"loc-{COMPANY_SHOPIFY}"}
+
+
+def test_precios_escapa_el_sku(entorno, shopify_precios):
+    vambee_service.consultar_precios({"customer_id": CUSTOMER, "skus": ['A" OR sku:*']})
+    assert shopify_precios[0]["query"] == 'sku:"A\\" OR sku:*"'
+
+
+@pytest.mark.parametrize("body, status", [
+    ({"customer_id": CUSTOMER}, 400),
+    ({"customer_id": CUSTOMER, "skus": [""]}, 400),
+    ({"customer_id": CUSTOMER, "skus": [f"S{i}" for i in range(51)]}, 400),
+    ({"skus": ["SKU-1"]}, 400),
+    ({"customer_id": "999", "skus": ["SKU-1"]}, 403),
+    ({"customer_id": CUSTOMER, "shopify_company_id": "1", "skus": ["SKU-1"]}, 403),
+])
+def test_precios_rechazados(entorno, shopify_precios, body, status):
+    with pytest.raises(VambeeError) as e:
+        vambee_service.consultar_precios(body)
+    assert e.value.status == status
+    assert shopify_precios == []
+
+
+def test_precios_con_firma_activa_la_exige(entorno, shopify_precios, monkeypatch):
+    monkeypatch.setenv("VAMBEE_SESSION_SECRET", "s3cr3t")
+    with pytest.raises(PermissionError):
+        vambee_service.consultar_precios({"customer_id": CUSTOMER, "skus": ["SKU-1"]})

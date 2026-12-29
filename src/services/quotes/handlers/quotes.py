@@ -432,9 +432,8 @@ def _log_vambee_rechazado(motivo: str, status_code: int, error: Exception) -> No
     )
 
 
-@app.post("/api/v1/quotes/webhooks/vambee")
-@tracer.capture_method
-def vambee_webhook():
+def _vambee_request(accion) -> Response:
+    """Tronco común de las rutas de Vambee: clave, body y errores."""
     try:
         require_vambee_webhook_key(_headers_dict())
     except PermissionError as e:
@@ -447,7 +446,7 @@ def vambee_webhook():
     if not isinstance(body, dict):
         return _json_response(400, "Body inválido: se espera un objeto JSON")
     try:
-        status_code, data = vambee_service.handle_vambee_webhook(body)
+        status_code, data = accion(body)
         return _json_response(status_code, "OK", data)
     except PermissionError as e:
         _log_vambee_rechazado("sesion", 401, e)
@@ -458,6 +457,18 @@ def vambee_webhook():
     except Exception:
         logger.exception("Error procesando webhook Vambee")
         return _json_response(500, "Error procesando webhook Vambee")
+
+
+@app.post("/api/v1/quotes/webhooks/vambee")
+@tracer.capture_method
+def vambee_webhook():
+    return _vambee_request(vambee_service.handle_vambee_webhook)
+
+
+@app.post("/api/v1/quotes/webhooks/vambee/prices")
+@tracer.capture_method
+def vambee_prices():
+    return _vambee_request(vambee_service.consultar_precios)
 
 
 # ---------------------------------------------------------------------------

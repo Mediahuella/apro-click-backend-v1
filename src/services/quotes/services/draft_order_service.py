@@ -210,6 +210,22 @@ query variantePorSKU($query: String!) {
 }
 """
 
+#: Precio de la variante en la lista (catálogo B2B) de una sucursal.
+_VARIANT_PRICES = """
+query preciosPorSucursal($query: String!, $location: ID!, $context: ContextualPricingContext!) {
+  productVariants(first: 250, query: $query) {
+    nodes {
+      id
+      sku
+      displayName
+      product { status publishedInContext(context: {companyLocationId: $location}) }
+      contextualPricing(context: $context) { price { amount currencyCode } }
+      stock: metafield(namespace: "aproclick", key: "stock") { value }
+    }
+  }
+}
+"""
+
 _VARIANTS_STOCK = """
 query stockVariantes($ids: [ID!]!) {
   nodes(ids: $ids) {
@@ -394,6 +410,38 @@ def resolve_variant_by_sku(shop_domain: str, token: str, sku: str) -> dict | Non
     except Exception as e:
         logger.warning("No se pudo resolver variant por SKU", sku=sku, error=str(e))
         return None
+
+
+def fetch_location_prices(
+    shop_domain: str, token: str, location_gid: str, skus: list[str]
+) -> dict[str, dict]:
+    """``{sku en minúsculas: nodo ProductVariant}`` con el precio de la sucursal.
+
+    ``contextualPricing`` aplica la lista de precios de la empresa, la misma con
+    que se arma el Draft Order. Quedan fuera los productos que la empresa no
+    puede comprar (inactivos o no publicados en su catálogo). A diferencia de
+    ``resolve_variant_by_sku``, un error de Shopify se propaga: no se debe
+    informar como «SKU inexistente».
+    """
+    pedidos = {s.strip().lower() for s in skus}
+    terminos = [s.replace("\\", "\\\\").replace('"', '\\"') for s in skus]
+    data = graphql_call(shop_domain, token, _VARIANT_PRICES, {
+        "query": " OR ".join(f'sku:"{t}"' for t in terminos),
+        "location": location_gid,
+        "context": {"companyLocationId": location_gid},
+    })
+    out: dict[str, dict] = {}
+    for node in (data.get("productVariants") or {}).get("nodes") or []:
+        sku = (node.get("sku") or "").strip().lower()
+        product = node.get("product") or {}
+        if (
+            sku in pedidos
+            and product.get("status") == "ACTIVE"
+            and product.get("publishedInContext")
+            and ((node.get("contextualPricing") or {}).get("price") or {}).get("amount") is not None
+        ):
+            out.setdefault(sku, node)
+    return out
 
 
 def variant_stock(node: dict | None) -> int | None:

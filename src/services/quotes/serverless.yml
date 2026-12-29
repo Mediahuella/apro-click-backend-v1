@@ -159,6 +159,10 @@ functions:
       - httpApi:
           path: /api/v1/quotes/webhooks/vambee
           method: post
+      # Precios de la lista del cliente logueado, para el chat de Vambee.
+      - httpApi:
+          path: /api/v1/quotes/webhooks/vambee/prices
+          method: post
       # Pagos con crédito: mismo payload y mismo ciclo que transferencias,
       # cambia solo el tag del pedido en Shopify. APRO IA emite los dos
       # documentos por separado y por eso van en rutas distintas.

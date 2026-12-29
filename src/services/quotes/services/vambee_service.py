@@ -57,6 +57,7 @@ EVENTS = (EVENT_CREATED, EVENT_UPDATED)
 
 EXTERNAL_ID_MAX_LEN = 64
 MAX_LINES = 200
+MAX_PRICE_SKUS = 50
 MAX_QUANTITY = 100_000
 COMMENT_MAX_LEN = 2000
 #: Estados en que Vambee ya no puede editar la cotización.
@@ -471,16 +472,8 @@ def _actualizar(
     return 200, _respuesta(quote_id, rechazadas)
 
 
-def handle_vambee_webhook(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    """Punto de entrada del webhook. Devuelve ``(status_code, data)``.
-
-    Lanza ``VambeeError`` (con su código) o ``PermissionError`` (firma
-    inválida → 401).
-    """
-    event = str(body.get("event") or "").strip()
-    if event not in EVENTS:
-        raise VambeeError(400, f"event debe ser uno de: {', '.join(EVENTS)}")
-    external_id = _external_id(body)
+def _identidad(body: dict[str, Any], event: str) -> tuple[str, str]:
+    """``(customer_id, company_id)`` numéricos; verifica la firma si está activa."""
     customer_id = _numeric_id(body.get("customer_id"), "customer_id", required=True)
     company_id = _numeric_id(
         body.get("shopify_company_id"), "shopify_company_id", required=False
@@ -492,11 +485,81 @@ def handle_vambee_webhook(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         logger.warning(
             "Webhook Vambee sin firma de sesión (VAMBEE_SESSION_SECRET vacía): "
             "se confía en el customer_id que manda el chat",
-            extra={"external_id": external_id, "event": event},
+            extra={"external_id": body.get("external_id"), "event": event},
         )
+    return customer_id, company_id
+
+
+def _skus(body: dict[str, Any]) -> list[str]:
+    raw = body.get("skus")
+    if not isinstance(raw, list) or not raw:
+        raise VambeeError(400, "skus debe ser una lista con al menos un SKU")
+    por_clave: dict[str, str] = {}
+    for item in raw:
+        sku = str(item).strip() if isinstance(item, (str, int)) else ""
+        if not sku:
+            raise VambeeError(400, "Cada SKU debe ser un texto no vacío")
+        por_clave.setdefault(sku.lower(), sku)
+    if len(por_clave) > MAX_PRICE_SKUS:
+        raise VambeeError(400, f"Máximo {MAX_PRICE_SKUS} SKU por consulta")
+    return list(por_clave.values())
+
+
+def consultar_precios(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Precios netos de la lista de la empresa del cliente logueado (solo lectura)."""
+    skus = _skus(body)
+    customer_id, company_id = _identidad(body, "prices")
+    with get_session() as session:
+        _, company = _resolver_cliente(session, customer_id, company_id)
+        company_name = company.name
+        company_gid = company.shopify_company_id
+        shop_domain, token = resolve_store_token(session)
+    # Misma sucursal que usa el Draft Order: el precio informado es el cotizado.
+    location_gid = draft_order_service.first_location_for_company(
+        shop_domain, token, company_gid
+    )
+    if not location_gid:
+        raise VambeeError(409, "La empresa no tiene una sucursal B2B para calcular precios")
+    variantes = draft_order_service.fetch_location_prices(
+        shop_domain, token, location_gid, skus
+    )
+    precios: list[dict[str, Any]] = []
+    for sku in skus:
+        node = variantes.get(sku.lower())
+        if not node:
+            continue
+        price = node["contextualPricing"]["price"]
+        stock = draft_order_service.variant_stock(node)
+        precios.append({
+            "sku": node["sku"],
+            "title": node.get("displayName"),
+            "net_price": str(Decimal(str(price["amount"])).quantize(Decimal("1"))),
+            "currency": price.get("currencyCode") or "CLP",
+            "stock": max(stock or 0, 0),
+            "on_demand": draft_order_service.is_on_demand(stock, 1),
+        })
+    return 200, {
+        "company": company_name,
+        "tax_included": False,
+        "prices": precios,
+        "not_found": [s for s in skus if s.lower() not in variantes],
+    }
+
+
+def handle_vambee_webhook(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Punto de entrada del webhook. Devuelve ``(status_code, data)``.
+
+    Lanza ``VambeeError`` (con su código) o ``PermissionError`` (firma
+    inválida → 401).
+    """
+    event = str(body.get("event") or "").strip()
+    if event not in EVENTS:
+        raise VambeeError(400, f"event debe ser uno de: {', '.join(EVENTS)}")
+    external_id = _external_id(body)
+    customer_id, company_id = _identidad(body, event)
     if event == EVENT_CREATED:
         return _crear(body, external_id, customer_id, company_id)
     return _actualizar(body, external_id, customer_id, company_id)
 
 
-__all__ = ["VambeeError", "handle_vambee_webhook", "build_patch_body", "SOURCE"]
+__all__ = ["VambeeError", "consultar_precios", "handle_vambee_webhook", "build_patch_body", "SOURCE"]
