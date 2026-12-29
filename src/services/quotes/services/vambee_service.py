@@ -210,18 +210,26 @@ def _find_quote(session, external_id: str) -> QuoteRequest | None:
 
 
 def _resolve_skus(
-    shop_domain: str, token: str, skus: list[str]
-) -> tuple[dict[str, dict], list[dict[str, str]]]:
-    """``{sku_lower: variant}`` y las líneas rechazadas (SKU inexistente)."""
-    resueltos: dict[str, dict] = {}
-    rechazadas: list[dict[str, str]] = []
-    for sku in skus:
-        variant = draft_order_service.resolve_variant_by_sku(shop_domain, token, sku)
-        if variant:
-            resueltos[sku.lower()] = variant
-        else:
-            rechazadas.append({"sku": sku, "reason": "SKU no encontrado en el catálogo"})
-    return resueltos, rechazadas
+    shop_domain: str, token: str, company_gid: str, skus: list[str]
+) -> tuple[dict[str, dict], list[str]]:
+    """``{sku en minúsculas: variante}`` con el precio de la empresa, y los SKU
+    que no existen o que la empresa no puede comprar.
+
+    Usa la misma sucursal que el Draft Order: el precio informado es el cotizado.
+    """
+    location_gid = draft_order_service.first_location_for_company(
+        shop_domain, token, company_gid
+    )
+    if not location_gid:
+        raise VambeeError(409, "La empresa no tiene una sucursal B2B para calcular precios")
+    variantes = draft_order_service.fetch_location_prices(
+        shop_domain, token, location_gid, skus
+    )
+    return variantes, [s for s in skus if s.lower() not in variantes]
+
+
+def _rechazadas(skus: list[str]) -> list[dict[str, str]]:
+    return [{"sku": s, "reason": "SKU no encontrado en el catálogo"} for s in skus]
 
 
 # ---------------------------------------------------------------------------
@@ -278,9 +286,10 @@ def _crear(
             nueva = True
             client, company = _resolver_cliente(session, customer_id, company_id)
             shop_domain, token = resolve_store_token(session)
-            variantes, rechazadas = _resolve_skus(
-                shop_domain, token, [ln["sku"] for ln in lineas]
+            variantes, sin_catalogo = _resolve_skus(
+                shop_domain, token, company.shopify_company_id, [ln["sku"] for ln in lineas]
             )
+            rechazadas = _rechazadas(sin_catalogo)
             if not variantes:
                 raise VambeeError(
                     422,
@@ -312,6 +321,9 @@ def _crear(
                         sku=variant.get("sku") or ln["sku"],
                         title=variant.get("displayName") or ln["sku"],
                         quantity=ln["quantity"],
+                        # Precio de lista, igual que el carrito: lo usan APRO IA
+                        # (rechaza precio 0), el PDF y el dashboard.
+                        requested_unit_price=draft_order_service.location_price(variant),
                         on_demand=draft_order_service.is_on_demand(
                             draft_order_service.variant_stock(variant), ln["quantity"]
                         ),
@@ -369,14 +381,14 @@ def _numeric_tail(value: str | None) -> str | None:
 def build_patch_body(
     quote: QuoteRequest,
     lineas: list[dict[str, Any]],
-    nuevas_validas: set[str],
+    nuevas_validas: dict[str, Decimal | None],
     body: dict[str, Any],
 ) -> dict[str, Any]:
     """Traduce el estado completo de Vambee al body de ``update_quote_lines``.
 
     - SKU ya en la cotización con otra cantidad/comentario → ``lines[{id, …}]``.
     - SKU que ya no viene → ``quantity: 0`` (se quita).
-    - SKU nuevo (y existente en el catálogo) → ``new_lines``.
+    - SKU nuevo (en ``nuevas_validas``, con su precio de lista) → ``new_lines``.
     - ``shipping`` presente → ``shipping_line`` (``null`` = sin envío).
     - ``comment`` presente → ``comment``.
     Los precios no se tocan: si SALES ya negoció una línea, se conserva.
@@ -397,7 +409,10 @@ def build_patch_body(
         if len(cambio) > 1:
             patch_lines.append(cambio)
     new_lines = [
-        {k: v for k, v in pedida.items() if k in ("sku", "quantity", "comment")}
+        {
+            **{k: v for k, v in pedida.items() if k in ("sku", "quantity", "comment")},
+            "requested_unit_price": nuevas_validas[sku],
+        }
         for sku, pedida in pedidas.items()
         if sku not in actuales and sku in nuevas_validas
     ]
@@ -438,11 +453,16 @@ def _actualizar(
         actuales = {(ln.sku or "").strip().lower() for ln in quote.lines}
         nuevas = [ln["sku"] for ln in lineas if ln["sku"].lower() not in actuales]
         rechazadas: list[dict[str, str]] = []
-        validas: set[str] = set()
+        validas: dict[str, Decimal | None] = {}
         if nuevas:
             shop_domain, token = resolve_store_token(session, quote.shop_domain)
-            variantes, rechazadas = _resolve_skus(shop_domain, token, nuevas)
-            validas = set(variantes)
+            variantes, sin_catalogo = _resolve_skus(
+                shop_domain, token, company.shopify_company_id, nuevas
+            )
+            rechazadas = _rechazadas(sin_catalogo)
+            validas = {
+                sku: draft_order_service.location_price(v) for sku, v in variantes.items()
+            }
         quedan = [
             ln for ln in lineas
             if ln["sku"].lower() in actuales or ln["sku"].lower() in validas
@@ -514,27 +534,18 @@ def consultar_precios(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         company_name = company.name
         company_gid = company.shopify_company_id
         shop_domain, token = resolve_store_token(session)
-    # Misma sucursal que usa el Draft Order: el precio informado es el cotizado.
-    location_gid = draft_order_service.first_location_for_company(
-        shop_domain, token, company_gid
-    )
-    if not location_gid:
-        raise VambeeError(409, "La empresa no tiene una sucursal B2B para calcular precios")
-    variantes = draft_order_service.fetch_location_prices(
-        shop_domain, token, location_gid, skus
-    )
+    variantes, sin_catalogo = _resolve_skus(shop_domain, token, company_gid, skus)
     precios: list[dict[str, Any]] = []
     for sku in skus:
         node = variantes.get(sku.lower())
         if not node:
             continue
-        price = node["contextualPricing"]["price"]
         stock = draft_order_service.variant_stock(node)
         precios.append({
             "sku": node["sku"],
             "title": node.get("displayName"),
-            "net_price": str(Decimal(str(price["amount"])).quantize(Decimal("1"))),
-            "currency": price.get("currencyCode") or "CLP",
+            "net_price": str(draft_order_service.location_price(node).quantize(Decimal("1"))),
+            "currency": node["contextualPricing"]["price"].get("currencyCode") or "CLP",
             "stock": max(stock or 0, 0),
             "on_demand": draft_order_service.is_on_demand(stock, 1),
         })
@@ -542,7 +553,7 @@ def consultar_precios(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         "company": company_name,
         "tax_included": False,
         "prices": precios,
-        "not_found": [s for s in skus if s.lower() not in variantes],
+        "not_found": sin_catalogo,
     }
 
 

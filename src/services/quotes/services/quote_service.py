@@ -2213,6 +2213,7 @@ def update_quote_lines(quote_id: str, body: dict[str, Any]) -> dict[str, Any]:
                     on_demand=draft_order_service.is_on_demand(
                         draft_order_service.variant_stock(variant), qty
                     ),
+                    requested_unit_price=_to_decimal(nl.get("requested_unit_price")),
                     negotiated_unit_price=_to_decimal(nl.get("negotiated_unit_price")),
                     comment=_line_comment(nl.get("comment")),
                     currency=default_currency,

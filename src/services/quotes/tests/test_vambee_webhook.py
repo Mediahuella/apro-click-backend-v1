@@ -12,6 +12,7 @@ from __future__ import annotations
 import sys
 import uuid as uuid_mod
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,8 @@ CATALOGO = {
     "SKU-3": {"id": "gid://shopify/ProductVariant/3", "sku": "SKU-3", "displayName": "Producto 3"},
 }
 
+PRECIOS = {"SKU-1": "1000.0", "SKU-2": "2000.0", "SKU-3": "3000.0"}
+
 
 @compiles(JSONB, "sqlite")
 def _jsonb_as_json_on_sqlite(type_, compiler, **kw):
@@ -70,8 +73,15 @@ def entorno(monkeypatch):
     monkeypatch.setattr(vambee_service, "get_session", _get_session)
     monkeypatch.setattr(vambee_service, "resolve_store_token", lambda *a, **k: (SHOP, "tok"))
     monkeypatch.setattr(
-        draft_order_service, "resolve_variant_by_sku",
-        lambda shop, token, sku: CATALOGO.get(sku.upper()),
+        draft_order_service, "graphql_call",
+        lambda shop, token, query, variables, **kw: {"productVariants": {"nodes": [
+            {**v, "product": {"status": "ACTIVE", "publishedInContext": True},
+             "contextualPricing": {"price": {"amount": PRECIOS[sku], "currencyCode": "CLP"}}}
+            for sku, v in CATALOGO.items()
+        ]}},
+    )
+    monkeypatch.setattr(
+        draft_order_service, "first_location_for_company", lambda *a: "gid://shopify/CompanyLocation/1"
     )
     monkeypatch.setattr(quote_service, "_admin_emails", lambda session, company: [])
     procesadas: list[str] = []
@@ -277,10 +287,11 @@ def test_patch_body_diferencias():
     l1, l2 = q.lines
     lineas = [{"sku": "SKU-1", "quantity": 12}, {"sku": "SKU-3", "quantity": 4, "comment": "urgente"}]
     body = {"shipping": None, "comment": "hola"}
-    patch = build_patch_body(q, lineas, {"sku-3"}, body)
+    patch = build_patch_body(q, lineas, {"sku-3": Decimal("3000")}, body)
     assert patch == {
         "lines": [{"id": str(l1.id), "quantity": 12}, {"id": str(l2.id), "quantity": 0}],
-        "new_lines": [{"sku": "SKU-3", "quantity": 4, "comment": "urgente"}],
+        "new_lines": [{"sku": "SKU-3", "quantity": 4, "comment": "urgente",
+                       "requested_unit_price": Decimal("3000")}],
         "shipping_line": None,
     }
 
@@ -289,7 +300,18 @@ def test_patch_body_sin_cambios_vacio():
     q = _quote_con_lineas()
     lineas = [{"sku": "sku-1", "quantity": 10}, {"sku": "SKU-2", "quantity": 1, "comment": "nota"}]
     body = {"shipping": {"title": "Despacho", "price": 1000}}
-    assert build_patch_body(q, lineas, set(), body) == {}
+    assert build_patch_body(q, lineas, {}, body) == {}
+
+
+def test_creada_guarda_el_precio_de_lista(entorno):
+    """Sin precio, APRO IA rechaza la cotización («Producto con precio inválido»)."""
+    _, creada = _crear()
+    with entorno["session"]() as s:
+        lineas = s.scalars(select(QuoteRequestLine)).all()
+        assert {ln.sku: ln.requested_unit_price for ln in lineas} == {
+            ln["sku"]: Decimal(PRECIOS[ln["sku"]]) for ln in creada["lines"]
+        }
+        assert all(ln.negotiated_unit_price is None for ln in lineas)
 
 
 def test_updated_aplica_patch(entorno):
@@ -302,7 +324,9 @@ def test_updated_aplica_patch(entorno):
     quote_id, body = entorno["patches"][0]
     assert quote_id == creada["id"]
     assert body["lines"][0]["quantity"] == 20
-    assert body["new_lines"] == [{"sku": "SKU-2", "quantity": 1}]
+    assert body["new_lines"] == [
+        {"sku": "SKU-2", "quantity": 1, "requested_unit_price": Decimal("2000.0")}
+    ]
     assert "shipping_line" not in body  # shipping ausente = sin cambios
 
 

@@ -412,6 +412,12 @@ def resolve_variant_by_sku(shop_domain: str, token: str, sku: str) -> dict | Non
         return None
 
 
+def location_price(node: dict) -> Decimal | None:
+    """Precio neto de lista de un nodo de ``fetch_location_prices``."""
+    amount = ((node.get("contextualPricing") or {}).get("price") or {}).get("amount")
+    return None if amount is None else Decimal(str(amount))
+
+
 def fetch_location_prices(
     shop_domain: str, token: str, location_gid: str, skus: list[str]
 ) -> dict[str, dict]:
@@ -424,23 +430,24 @@ def fetch_location_prices(
     informar como «SKU inexistente».
     """
     pedidos = {s.strip().lower() for s in skus}
-    terminos = [s.replace("\\", "\\\\").replace('"', '\\"') for s in skus]
-    data = graphql_call(shop_domain, token, _VARIANT_PRICES, {
-        "query": " OR ".join(f'sku:"{t}"' for t in terminos),
-        "location": location_gid,
-        "context": {"companyLocationId": location_gid},
-    })
+    terminos = [s.strip().replace("\\", "\\\\").replace('"', '\\"') for s in skus]
     out: dict[str, dict] = {}
-    for node in (data.get("productVariants") or {}).get("nodes") or []:
-        sku = (node.get("sku") or "").strip().lower()
-        product = node.get("product") or {}
-        if (
-            sku in pedidos
-            and product.get("status") == "ACTIVE"
-            and product.get("publishedInContext")
-            and ((node.get("contextualPricing") or {}).get("price") or {}).get("amount") is not None
-        ):
-            out.setdefault(sku, node)
+    for i in range(0, len(terminos), 50):
+        data = graphql_call(shop_domain, token, _VARIANT_PRICES, {
+            "query": " OR ".join(f'sku:"{t}"' for t in terminos[i : i + 50]),
+            "location": location_gid,
+            "context": {"companyLocationId": location_gid},
+        })
+        for node in (data.get("productVariants") or {}).get("nodes") or []:
+            sku = (node.get("sku") or "").strip().lower()
+            product = node.get("product") or {}
+            if (
+                sku in pedidos
+                and product.get("status") == "ACTIVE"
+                and product.get("publishedInContext")
+                and location_price(node) is not None
+            ):
+                out.setdefault(sku, node)
     return out
 
 

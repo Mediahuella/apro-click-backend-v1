@@ -188,6 +188,8 @@ class Pruebas:
                 return f"quedó {d['status']}: el registro en APRO IA o el Draft Order falló, revisar el log"
             if not (d["folio"] and d["pdf_url"] and d["pay_url"]):
                 return "falta folio, pdf_url o pay_url"
+            if not d["apro_ia_folio"]:
+                return "no se registró en APRO IA (sin apro_ia_folio), revisar el log de quotes"
             if [r["sku"] for r in d["rejected_lines"]] != [SKU_INEXISTENTE]:
                 return "rejected_lines no trae el SKU inexistente"
             return lineas({a: 2, b: 1})(d)
@@ -210,7 +212,9 @@ class Pruebas:
         self.informar("Editar una cantidad", 200, self.post(RUTA, cambio), lineas({a: 3, b: 1}))
         cambio = {**cambio, "lines": [{"sku": a, "quantity": 3}]}
         self.informar("Quitar un producto", 200, self.post(RUTA, cambio), lineas({a: 3}))
-        self.informar("Reenviar sin cambios", 200, self.post(RUTA, cambio), lineas({a: 3}))
+        cambio = {**cambio, "lines": [{"sku": a, "quantity": 3}, {"sku": b, "quantity": 2}]}
+        self.informar("Agregar un producto", 200, self.post(RUTA, cambio), lineas({a: 3, b: 2}))
+        self.informar("Reenviar sin cambios", 200, self.post(RUTA, cambio), lineas({a: 3, b: 2}))
         print(f"\nCotización {creada.get('folio') or creada.get('id')}: anularla desde el panel al terminar.")
         print(f"PDF: {creada.get('pdf_url')}")
 
