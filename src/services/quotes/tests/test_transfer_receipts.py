@@ -7,6 +7,7 @@ import re
 import uuid
 from contextlib import contextmanager
 from decimal import Decimal
+from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
@@ -25,6 +26,7 @@ from database.models.transfer_receipt import TransferReceipt
 from database.models.user import User
 from database.models.user_company import UserCompany
 from handlers import quotes as quotes_handler
+from handlers import transfer_receipts as sender
 from services import apro_ia_client, quote_service, quote_timeline_service, s3_uploads
 from services import transfer_receipt_service as svc
 
@@ -73,6 +75,8 @@ def db(monkeypatch):
         quote_service.draft_order_service, "mark_order_paid", lambda *a, **k: {}
     )
     monkeypatch.setattr(svc, "encolar_comprobante_transferencia", lambda **k: None)
+    # El envío en segundo plano corre aquí mismo.
+    monkeypatch.setattr(svc, "enqueue_send", svc.send_to_apro_ia)
     monkeypatch.setenv("TRANSFER_RECEIPTS_BUCKET", "comprobantes")
     monkeypatch.setenv("QUOTES_PUBLIC_API_KEY", "clave")
     for var in ("APRO_IA_RECEIPTS_ENV", "APRO_IA_RECEIPTS_URL", "APRO_IA_RECEIPTS_URL_QA"):
@@ -243,6 +247,47 @@ def test_si_apro_ia_falla_el_cliente_no_se_entera_y_queda_pendiente(
     assert _estado(db, rid).apro_ia_error == "HTTP 500"
     with db() as s:
         assert svc.pending_receipt_ids(s) == [rid]
+
+
+def test_el_envio_se_encarga_a_otra_lambda_sin_esperar(monkeypatch):
+    llamadas = []
+
+    class _Lambda:
+        def invoke(self, **k):
+            llamadas.append(k)
+
+    monkeypatch.setenv("TRANSFER_RECEIPT_SENDER_FUNCTION", "envio")
+    monkeypatch.setattr(svc.boto3, "client", lambda nombre: _Lambda())
+    svc.enqueue_send("abc")
+    assert llamadas[0]["FunctionName"] == "envio"
+    assert llamadas[0]["InvocationType"] == "Event"
+    assert json.loads(llamadas[0]["Payload"]) == {"receipt_id": "abc"}
+
+
+def test_si_no_se_puede_encargar_el_envio_queda_pendiente(
+    db, pedido, s3, envio_qa, monkeypatch
+):
+    def falla(_):
+        raise RuntimeError("sin permiso")
+
+    monkeypatch.setattr(svc, "enqueue_send", falla)
+    rid = _subir(s3, pedido)
+    assert svc.confirm_upload("100", rid)["status"] == "RECIBIDO"
+    with db() as s:
+        assert svc.pending_receipt_ids(s) == [rid]
+
+
+def test_la_lambda_de_envio_marca_el_comprobante(db, pedido, s3, envio_qa, monkeypatch):
+    monkeypatch.setattr(svc, "enqueue_send", lambda _: None)
+    rid = _subir(s3, pedido)
+    svc.confirm_upload("100", rid)
+    assert envio_qa == []
+    contexto = SimpleNamespace(
+        function_name="envio", memory_limit_in_mb=512,
+        invoked_function_arn="arn", aws_request_id="1",
+    )
+    assert sender.lambda_handler({"receipt_id": rid}, contexto) == {"enviado": True}
+    assert _estado(db, rid).apro_ia_sent_at is not None
 
 
 def test_peticion_a_apro_ia(monkeypatch):

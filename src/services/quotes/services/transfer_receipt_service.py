@@ -8,10 +8,12 @@ Flujo (página «Comprobantes», extensión ``comprobantes-cliente``):
    para que el navegador suba el archivo directo (la Lambda no acepta más de
    6 MB por petición).
 3. ``confirm_upload``: comprueba que el archivo llegó y es lo que dice ser, lo
-   deja ``RECIBIDO``, avisa al equipo por correo e intenta enviarlo a APRO IA.
+   deja ``RECIBIDO``, avisa al equipo por correo y encarga el envío a APRO IA.
 
 A APRO IA se le envía un JSON con el pedido y un link estable al archivo
-(``file_redirect_url``), no el archivo. El envío es best-effort y va al ambiente
+(``file_redirect_url``), no el archivo. Lo hace otra Lambda en segundo plano
+(``handlers/transfer_receipts.py``), porque APRO IA puede tardar más de 30 s en
+responder. El envío es best-effort y va al ambiente
 ``APRO_IA_RECEIPTS_ENV`` (``qa`` por defecto). En QA solo se envían los de las
 empresas de ``APRO_IA_QA_ALLOWED_RUTS``: los del resto quedan pendientes
 (``apro_ia_sent_at`` nulo) y ``scripts/enviar_comprobantes_pendientes.py`` los
@@ -21,10 +23,13 @@ El resultado lo trae el webhook de transferencias (``apply_transfer_result``).
 """
 from __future__ import annotations
 
+import json
+import os
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+import boto3
 from aws_lambda_powertools import Logger
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -183,10 +188,10 @@ def confirm_upload(shopify_company_id: str, receipt_id: str) -> dict[str, Any]:
             extra={"receipt_id": payload["id"]},
         )
     try:
-        send_to_apro_ia(payload["id"])
+        enqueue_send(payload["id"])
     except Exception:
         logger.exception(
-            "No se pudo procesar el envío del comprobante a APRO IA",
+            "No se pudo encargar el envío del comprobante a APRO IA",
             extra={"receipt_id": payload["id"]},
         )
     return payload
@@ -271,6 +276,15 @@ def _timestamp(fecha: datetime) -> str:
     if fecha.tzinfo is None:
         fecha = fecha.replace(tzinfo=timezone.utc)
     return fecha.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def enqueue_send(receipt_id: str) -> None:
+    """Encarga el envío a la Lambda ``sendTransferReceipt`` sin esperar el resultado."""
+    boto3.client("lambda").invoke(
+        FunctionName=os.environ["TRANSFER_RECEIPT_SENDER_FUNCTION"],
+        InvocationType="Event",
+        Payload=json.dumps({"receipt_id": receipt_id}).encode(),
+    )
 
 
 def send_to_apro_ia(receipt_id: str) -> bool:

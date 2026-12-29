@@ -295,7 +295,7 @@ def build_productos(
 # Comprobantes de transferencia
 # ---------------------------------------------------------------------------
 def comprobantes_env() -> str:
-    """Ambiente que recibe los comprobantes: ``qa`` hasta que APRO publique prod."""
+    """Ambiente que recibe los comprobantes: ``qa`` (por defecto) o ``prod``."""
     return (os.environ.get("APRO_IA_RECEIPTS_ENV") or ENV_QA).strip().lower()
 
 
@@ -307,6 +307,10 @@ def _receipts_url() -> str:
 def comprobantes_habilitados() -> bool:
     """Sin URL para el ambiente elegido, el envío está apagado."""
     return bool(_receipts_url())
+
+
+#: APRO IA responde al terminar de procesar el archivo: 35,8 s medidos en QA.
+COMPROBANTE_TIMEOUT_S = 120
 
 
 def enviar_comprobante(*, order: str, url_file: str, timestamp: str) -> None:
@@ -328,7 +332,7 @@ def enviar_comprobante(*, order: str, url_file: str, timestamp: str) -> None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=COMPROBANTE_TIMEOUT_S) as resp:
             logger.info(
                 "Comprobante enviado a APRO IA",
                 extra={"env": env, "order": order, "status": resp.status},

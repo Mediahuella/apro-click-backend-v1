@@ -11,6 +11,8 @@ custom:
   # Bucket privado con lo que suben los clientes: comprobantes de transferencia y
   # órdenes de compra (prefijo `oc/`).
   receiptsBucketName: apro-click-${self:provider.stage}-transfer-receipts
+  # Nombre fijo para que el permiso de invocación no dependa del recurso.
+  receiptSenderName: ${self:service}-${self:provider.stage}-sendTransferReceipt
 
 package: ${file(../../serverless.package.yml):package}
 
@@ -41,9 +43,9 @@ provider:
     QUOTES_PUBLIC_BASE_URL: ${env:QUOTES_PUBLIC_BASE_URL, ''}
     QUOTES_PDF_BUCKET: ${self:custom.pdfBucketName}
     TRANSFER_RECEIPTS_BUCKET: ${self:custom.receiptsBucketName}
+    TRANSFER_RECEIPT_SENDER_FUNCTION: ${self:custom.receiptSenderName}
     # Endpoint de APRO IA que recibe los comprobantes y ambiente en uso (qa|prod).
     # Sin URL para ese ambiente = envío apagado: se guardan y quedan pendientes.
-    # PENDIENTE: APRO aún no publica la URL de producción.
     APRO_IA_RECEIPTS_ENV: ${env:APRO_IA_RECEIPTS_ENV, 'qa'}
     APRO_IA_RECEIPTS_URL: ${env:APRO_IA_RECEIPTS_URL, ''}
     APRO_IA_RECEIPTS_URL_QA: ${env:APRO_IA_RECEIPTS_URL_QA, 'https://webhook-qa.apro.cl/shopify/aproclick/proof-of-payment'}
@@ -104,6 +106,10 @@ provider:
             - sqs:SendMessage
           Resource:
             Fn::ImportValue: apro-click-${self:provider.stage}-notifications-queue-arn
+        - Effect: Allow
+          Action:
+            - lambda:InvokeFunction
+          Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${self:custom.receiptSenderName}
 
 functions:
   health:
@@ -112,6 +118,15 @@ functions:
       - httpApi:
           path: /api/v1/health-${self:custom.serviceSlug}
           method: get
+
+  # Envía el comprobante a APRO IA en segundo plano (invocación asíncrona desde
+  # `quotes`). Sin reintentos: tras un timeout APRO puede tenerlo ya, y repetir el
+  # envío lo duplicaría. Los fallidos se ven en `transfer_receipts.apro_ia_error`.
+  sendTransferReceipt:
+    name: ${self:custom.receiptSenderName}
+    handler: handlers/transfer_receipts.lambda_handler
+    timeout: 150
+    maximumRetryAttempts: 0
 
   quotes:
     handler: handlers/quotes.lambda_handler
