@@ -236,8 +236,12 @@ def encolar_comprobante_transferencia(
     order_id: str,
     file_name: str,
     total: str | None = None,
+    uploaded_by: str | None = None,
 ) -> None:
-    """Encola el aviso al equipo de que un cliente subió un comprobante."""
+    """Encola el aviso al equipo de un comprobante nuevo.
+
+    ``uploaded_by``: usuario del panel que lo subió; ``None`` = el cliente.
+    """
     _encolar(
         "comprobante_transferencia",
         {
@@ -247,6 +251,7 @@ def encolar_comprobante_transferencia(
             "order_id": order_id,
             "file_name": file_name,
             "total": total,
+            "uploaded_by": uploaded_by,
         },
     )
 

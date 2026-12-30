@@ -1,4 +1,4 @@
-"""Comprobantes de transferencia que el cliente sube desde su cuenta.
+"""Comprobantes de transferencia: los sube el cliente o el equipo desde el panel.
 
 Flujo (página «Comprobantes», extensión ``comprobantes-cliente``):
 
@@ -19,6 +19,9 @@ empresas de ``APRO_IA_QA_ALLOWED_RUTS``: los del resto quedan pendientes
 (``apro_ia_sent_at`` nulo) y ``scripts/enviar_comprobantes_pendientes.py`` los
 envía cuando se active producción.
 
+Desde el panel (``*_panel``) el flujo es el mismo, pero acotado a las empresas del
+usuario y dejando registrado quién lo subió.
+
 El resultado lo trae el webhook de transferencias (``apply_transfer_result``).
 """
 from __future__ import annotations
@@ -31,11 +34,12 @@ from typing import Any
 
 import boto3
 from aws_lambda_powertools import Logger
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, func, select, true
+from sqlalchemy.orm import Session, selectinload
 
 from database.engine import get_session
 from database.models.company import Company
+from database.models.quote_timeline import user_display_name
 from database.models.shopify_order import ShopifyOrder
 from database.models.transfer_receipt import (
     RECEIPT_APROBADO,
@@ -46,8 +50,14 @@ from database.models.transfer_receipt import (
 )
 from database.models.user import User
 from notifications.sqs_publisher import encolar_comprobante_transferencia
-from receipts import current_receipts, receipt_file_url, verify_receipt_token
+from receipts import (
+    current_receipts,
+    panel_receipt,
+    receipt_file_url,
+    verify_receipt_token,
+)
 from services import apro_ia_client, s3_uploads
+from utils.cognito_quote_access import accessible_company_uuids, is_platform_admin
 
 logger = Logger()
 
@@ -114,15 +124,68 @@ def list_pending_orders(shopify_company_id: str) -> dict[str, Any]:
         }
 
 
+def _alcance_panel(user: dict[str, Any]):
+    """Pedidos que el usuario puede gestionar: todos, o los de su cartera."""
+    if is_platform_admin(user):
+        return true()
+    return ShopifyOrder.company_id.in_(accessible_company_uuids(user))
+
+
+def list_pending_orders_panel(user: dict[str, Any]) -> dict[str, Any]:
+    with get_session() as session:
+        orders = [
+            o
+            for o in session.scalars(
+                select(ShopifyOrder)
+                .where(ShopifyOrder.financial_status == "pending", _alcance_panel(user))
+                .options(selectinload(ShopifyOrder.company))
+                .order_by(ShopifyOrder.created_at.desc())
+            )
+            if o.is_bank_transfer
+        ]
+        vigentes = current_receipts(session, [o.id for o in orders])
+        return {
+            "items": [
+                {
+                    "id": str(o.id),
+                    "order_name": o.order_name,
+                    "company_name": o.company.name if o.company else None,
+                    "created_at": o.created_at.isoformat() if o.created_at else None,
+                    "total_price": str(o.total_price) if o.total_price is not None else None,
+                    "currency": o.currency,
+                    "transfer_receipt": panel_receipt(vigentes.get(o.id)),
+                }
+                for o in orders
+            ]
+        }
+
+
 def create_upload(shopify_company_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    return _create_upload(
+        _orders_query(shopify_company_id), body, max_uploads=MAX_UPLOADS_PER_ORDER
+    )
+
+
+def create_upload_panel(user: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    pedidos = select(ShopifyOrder).where(
+        ShopifyOrder.financial_status == "pending", _alcance_panel(user)
+    )
+    return _create_upload(pedidos, body, user=user)
+
+
+def _create_upload(
+    pedidos: Any,
+    body: dict[str, Any],
+    *,
+    max_uploads: int | None = None,
+    user: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     content_type = s3_uploads.content_type_valido(body.get("content_type"))
     bucket = s3_uploads.bucket()
 
     with get_session() as session:
         order = session.scalar(
-            _orders_query(shopify_company_id).where(
-                ShopifyOrder.id == _uuid(body.get("order_id"))
-            )
+            pedidos.where(ShopifyOrder.id == _uuid(body.get("order_id")))
         )
         if order is None or not order.is_bank_transfer:
             raise ReceiptNotFoundError(
@@ -133,7 +196,7 @@ def create_upload(shopify_company_id: str, body: dict[str, Any]) -> dict[str, An
             .select_from(TransferReceipt)
             .where(TransferReceipt.order_id == order.id)
         )
-        if (subidas or 0) >= MAX_UPLOADS_PER_ORDER:
+        if max_uploads is not None and (subidas or 0) >= max_uploads:
             raise ValueError(
                 "Este pedido alcanzó el máximo de comprobantes. Contacta a tu vendedor."
             )
@@ -145,6 +208,8 @@ def create_upload(shopify_company_id: str, body: dict[str, Any]) -> dict[str, An
             content_type=content_type,
             s3_bucket=bucket,
             s3_key="",
+            uploaded_by_user_id=uuid.UUID(str(user["id"])) if user else None,
+            uploaded_by_name=user_display_name(user)[:255] if user else None,
         )
         receipt.s3_key = f"{order.id}/{receipt.id}.{s3_uploads.TIPOS[content_type][0]}"
         upload = s3_uploads.presigned_form(bucket, receipt.s3_key, content_type)
@@ -155,15 +220,27 @@ def create_upload(shopify_company_id: str, body: dict[str, Any]) -> dict[str, An
 
 
 def confirm_upload(shopify_company_id: str, receipt_id: str) -> dict[str, Any]:
+    return _confirm_upload(Company.shopify_company_id == shopify_company_id, receipt_id)
+
+
+def confirm_upload_panel(user: dict[str, Any], receipt_id: str) -> dict[str, Any]:
+    """Confirma una subida hecha por el propio usuario."""
+    return _confirm_upload(
+        and_(
+            TransferReceipt.uploaded_by_user_id == uuid.UUID(str(user["id"])),
+            _alcance_panel(user),
+        ),
+        receipt_id,
+    )
+
+
+def _confirm_upload(alcance: Any, receipt_id: str) -> dict[str, Any]:
     with get_session() as session:
         receipt = session.scalar(
             select(TransferReceipt)
             .join(ShopifyOrder, ShopifyOrder.id == TransferReceipt.order_id)
-            .join(Company, Company.id == ShopifyOrder.company_id)
-            .where(
-                TransferReceipt.id == _uuid(receipt_id),
-                Company.shopify_company_id == shopify_company_id,
-            )
+            .outerjoin(Company, Company.id == ShopifyOrder.company_id)
+            .where(TransferReceipt.id == _uuid(receipt_id), alcance)
         )
         if receipt is None:
             raise ReceiptNotFoundError("Comprobante no encontrado")
@@ -179,7 +256,7 @@ def confirm_upload(shopify_company_id: str, receipt_id: str) -> dict[str, Any]:
         payload = _receipt_payload(receipt) or {}
         session.commit()
 
-    # El comprobante ya está guardado: nada de lo que sigue debe fallarle al cliente.
+    # El comprobante ya está guardado: nada de lo que sigue debe fallarle a quien lo subió.
     try:
         _avisar_equipo(payload["id"])
     except Exception:
@@ -225,6 +302,13 @@ def _avisar_equipo(receipt_id: str) -> None:
             return
         order, company = receipt.order, receipt.order.company
         emails = _destinatarios(session, company)
+        autor = (
+            session.get(User, receipt.uploaded_by_user_id)
+            if receipt.uploaded_by_user_id
+            else None
+        )
+        if autor is not None:
+            emails = [e for e in emails if e != autor.email]
         aviso = {
             "staff_emails": emails,
             "company_name": (company.name if company else None) or "Sin empresa",
@@ -236,6 +320,7 @@ def _avisar_equipo(receipt_id: str) -> None:
                 if order.total_price is not None
                 else None
             ),
+            "uploaded_by": receipt.uploaded_by_name,
         }
     if emails:
         encolar_comprobante_transferencia(**aviso)

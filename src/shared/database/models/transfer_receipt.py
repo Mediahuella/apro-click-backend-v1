@@ -1,4 +1,6 @@
-"""Comprobante de transferencia que sube el cliente (``transfer_receipts``).
+"""Comprobante de transferencia (``transfer_receipts``).
+
+Lo sube el cliente desde su cuenta o el equipo desde el panel.
 
 Un pedido puede tener varios: el cliente puede reemplazar uno equivocado o
 subir otro si APRO IA rechazó el pago. El vigente es el más reciente que se
@@ -60,5 +62,11 @@ class TransferReceipt(Base, TimestampMixin, DictMixin):
     apro_ia_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     #: Folio de la transferencia en APRO IA con que se aprobó o rechazó.
     transfer_folio: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    #: Usuario del panel que lo subió. ``NULL`` en ambas = lo subió el cliente.
+    uploaded_by_user_id: Mapped[uuid_mod.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    uploaded_by_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     order = relationship("ShopifyOrder")

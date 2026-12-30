@@ -356,6 +356,48 @@ def confirm_transfer_receipt(receipt_id: str):
     )
 
 
+def _panel_receipts(accion):
+    """Tronco común de los comprobantes que sube el equipo desde el panel."""
+    try:
+        user = _require_negotiator()
+        return {"statusCode": 200, "message": "OK", "data": accion(user)}
+    except transfer_receipt_service.ReceiptNotFoundError as e:
+        raise NotFoundError(str(e))
+    except ValueError as e:
+        raise BadRequestError(str(e))
+    except (BadRequestError, UnauthorizedError, ForbiddenError):
+        raise
+    except Exception:
+        logger.exception("Error en los comprobantes del panel")
+        raise InternalServerError("Error procesando el comprobante")
+
+
+@app.get("/api/v1/quotes/transfer-receipts/panel")
+@tracer.capture_method
+def list_transfer_receipts_panel():
+    return _panel_receipts(transfer_receipt_service.list_pending_orders_panel)
+
+
+@app.post("/api/v1/quotes/transfer-receipts/panel")
+@tracer.capture_method
+def create_transfer_receipt_panel():
+    def _crear(user: dict):
+        body = app.current_event.json_body
+        if not isinstance(body, dict):
+            raise BadRequestError("Body inválido")
+        return transfer_receipt_service.create_upload_panel(user, body)
+
+    return _panel_receipts(_crear)
+
+
+@app.post("/api/v1/quotes/transfer-receipts/panel/<receipt_id>/confirm")
+@tracer.capture_method
+def confirm_transfer_receipt_panel(receipt_id: str):
+    return _panel_receipts(
+        lambda user: transfer_receipt_service.confirm_upload_panel(user, receipt_id)
+    )
+
+
 @app.get("/api/v1/quotes/transfer-receipts/<receipt_id>/file")
 @tracer.capture_method
 def download_transfer_receipt(receipt_id: str):

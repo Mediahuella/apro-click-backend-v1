@@ -930,8 +930,11 @@ def notify_comprobante_transferencia(
     order_id: str,
     file_name: str,
     total: str | None = None,
+    uploaded_by: str | None = None,
 ) -> None:
-    """Avisa al equipo que el cliente subió el comprobante de una transferencia.
+    """Avisa al equipo de un comprobante de transferencia nuevo.
+
+    ``uploaded_by``: usuario del panel que lo subió; ``None`` = el cliente.
 
     No lleva el link directo al archivo: se abre sin sesión y un correo se
     reenvía. El botón lleva al pedido en el panel, donde está el comprobante.
@@ -950,8 +953,10 @@ def notify_comprobante_transferencia(
         _antetitulo("Aviso interno · Pagos")
         + _titulo("Comprobante", "recibido", chico=True)
         + _p(
-            f"{_b(company_name)} subió el comprobante de transferencia del pedido "
-            f"{_b(order_name)}. El pedido sigue {_b('pendiente de pago')} hasta que se "
+            f"{_b(uploaded_by or company_name)} subió el comprobante de transferencia "
+            f"del pedido {_b(order_name)}"
+            + (f" de {_b(company_name)}" if uploaded_by else "")
+            + f". El pedido sigue {_b('pendiente de pago')} hasta que se "
             "valide la transferencia."
         )
         + _datos(filas)
@@ -959,7 +964,7 @@ def notify_comprobante_transferencia(
     )
     html = _correo(
         asunto=asunto,
-        previa=f"{company_name} subió el comprobante del pedido {order_name}.",
+        previa=f"{uploaded_by or company_name} subió el comprobante del pedido {order_name}.",
         contenido=contenido,
         pie=PIE_EQUIPO,
         aviso=("info", "Transferencia por validar"),

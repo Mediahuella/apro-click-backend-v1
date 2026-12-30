@@ -78,5 +78,6 @@ def panel_receipt(receipt: TransferReceipt | None) -> dict[str, Any] | None:
         "apro_ia_sent_at": (
             receipt.apro_ia_sent_at.isoformat() if receipt.apro_ia_sent_at else None
         ),
+        "uploaded_by_name": receipt.uploaded_by_name,
         "file_url": receipt_file_url(str(receipt.id)),
     }

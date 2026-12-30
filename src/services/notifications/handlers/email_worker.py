@@ -126,6 +126,7 @@ _HANDLERS: dict[str, Any] = {
         order_id=p["order_id"],
         file_name=p["file_name"],
         total=p.get("total"),
+        uploaded_by=p.get("uploaded_by"),
     ),
     "transferencia_estado": lambda p: notify_transferencia_estado(
         admin_emails=p["admin_emails"],

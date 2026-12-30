@@ -164,6 +164,16 @@ functions:
       - httpApi:
           path: /api/v1/quotes/transfer-receipts/{receipt_id}/file
           method: get
+      # Comprobantes que sube el equipo desde el panel (Bearer).
+      - httpApi:
+          path: /api/v1/quotes/transfer-receipts/panel
+          method: get
+      - httpApi:
+          path: /api/v1/quotes/transfer-receipts/panel
+          method: post
+      - httpApi:
+          path: /api/v1/quotes/transfer-receipts/panel/{receipt_id}/confirm
+          method: post
       - httpApi:
           path: /api/v1/quotes/webhooks/apro-ia
           method: post

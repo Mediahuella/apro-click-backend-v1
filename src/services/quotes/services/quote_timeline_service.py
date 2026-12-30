@@ -9,7 +9,7 @@ El alta de la cotización no se guarda como hito: se deriva de
 ``quote_requests.created_at``, así también aparece en las cotizaciones
 anteriores a la migración ``037``. Lo mismo el pago confirmado
 (``transfer_paid_at``) cuando no hay un hito registrado que lo cubra, y cada
-comprobante de transferencia que subió el cliente (``transfer_receipts``).
+comprobante de transferencia, del cliente o del equipo (``transfer_receipts``).
 
 El alcance (que el usuario pueda ver la cotización) lo valida el handler
 antes de llamar a este módulo.
@@ -179,6 +179,11 @@ def _hitos_comprobantes(
         )
         # Un pedido puede tener varios: el id de los derivados es por tipo.
         hito["id"] = f"{hito['id']}:{r.id}"
+        if r.uploaded_by_name:
+            hito["author"] = {
+                "id": str(r.uploaded_by_user_id) if r.uploaded_by_user_id else None,
+                "name": r.uploaded_by_name,
+            }
         out.append(hito)
     return out
 
