@@ -141,7 +141,7 @@ def list_pending_orders_panel(user: dict[str, Any]) -> dict[str, Any]:
                 .options(selectinload(ShopifyOrder.company))
                 .order_by(ShopifyOrder.created_at.desc())
             )
-            if o.is_bank_transfer
+            if o.admits_transfer_receipt
         ]
         vigentes = current_receipts(session, [o.id for o in orders])
         return {
@@ -187,7 +187,10 @@ def _create_upload(
         order = session.scalar(
             pedidos.where(ShopifyOrder.id == _uuid(body.get("order_id")))
         )
-        if order is None or not order.is_bank_transfer:
+        # El cliente solo ve sus transferencias; el equipo también los «manual».
+        if order is None or not (
+            order.admits_transfer_receipt if user else order.is_bank_transfer
+        ):
             raise ReceiptNotFoundError(
                 "El pedido no existe o ya no está pendiente de transferencia"
             )

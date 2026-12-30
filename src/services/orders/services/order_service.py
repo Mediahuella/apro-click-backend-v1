@@ -1410,6 +1410,73 @@ def mark_order_ready_for_pickup(user: dict[str, Any], order_id: str) -> dict[str
     return out
 
 
+_ORDER_PAYMENTS = """
+query pagosDelPedido($id: ID!) {
+  order(id: $id) {
+    transactions(first: 100) {
+      id kind status gateway paymentId authorizationCode createdAt
+      amountSet { shopMoney { amount currencyCode } }
+    }
+  }
+}
+"""
+
+#: Movimientos de dinero; una autorización por sí sola no es un pago.
+_PAYMENT_KINDS = {"SALE", "CAPTURE", "REFUND"}
+
+
+def get_order_payments_for_user(
+    user: dict[str, Any], order_id: str
+) -> list[dict[str, Any]] | None:
+    """Pagos y reembolsos exitosos del pedido, en vivo desde Shopify.
+
+    ``None`` si el pedido no existe o el usuario no puede verlo.
+    """
+    from utils.cognito_order_access import (  # noqa: WPS433
+        can_read_order,
+        get_order_by_id,
+    )
+
+    # La sesión se cierra antes de llamar a Shopify: el pool es de una conexión.
+    with get_session() as session:
+        row = get_order_by_id(session, order_id)
+        if not row or not can_read_order(user, row):
+            return None
+        shop_domain, shopify_order_id = row.shop_domain, row.shopify_order_id
+        token = session.scalar(
+            select(ShopifyAppInstallation.shopify_access_token).where(
+                ShopifyAppInstallation.shop_domain == shop_domain
+            )
+        )
+    if not (token or "").strip():
+        raise RuntimeError(f"Sin token de Shopify para {shop_domain}")
+    data = graphql_call(
+        shop_domain,
+        token.strip(),
+        _ORDER_PAYMENTS,
+        {"id": f"gid://shopify/Order/{shopify_order_id}"},
+        timeout=8,
+    )
+    out = []
+    for t in (data.get("order") or {}).get("transactions") or []:
+        if t.get("status") != "SUCCESS" or t.get("kind") not in _PAYMENT_KINDS:
+            continue
+        monto = (t.get("amountSet") or {}).get("shopMoney") or {}
+        out.append(
+            {
+                "id": t["id"],
+                "kind": t["kind"],
+                "gateway": t.get("gateway") or "",
+                "amount": monto.get("amount"),
+                "currency": monto.get("currencyCode"),
+                "payment_id": t.get("paymentId"),
+                "authorization_code": t.get("authorizationCode"),
+                "created_at": t.get("createdAt"),
+            }
+        )
+    return out
+
+
 def get_line_item_featured_images_for_order(
     user: dict[str, Any], order_id: str
 ) -> dict[str, str | None] | None:

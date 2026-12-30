@@ -38,6 +38,7 @@ from services.order_service import (  # noqa: E402
     fulfill_order,
     get_line_item_featured_images_for_order,
     get_order_for_user,
+    get_order_payments_for_user,
     get_order_stats_for_user,
     list_orders_for_user,
     mark_order_ready_for_pickup,
@@ -144,6 +145,22 @@ def order_line_images(order_id: str):
     except Exception:
         logger.exception("Error obteniendo imágenes de líneas")
         raise InternalServerError("Error obteniendo imágenes de líneas")
+
+
+@app.get("/api/v1/orders/<order_id>/payments")
+@tracer.capture_method
+def order_payments(order_id: str):
+    try:
+        user = _require_reader()
+        data = get_order_payments_for_user(user, order_id)
+        if data is None:
+            raise NotFoundError("Pedido no encontrado")
+        return {"statusCode": 200, "message": "OK", "data": data}
+    except (UnauthorizedError, NotFoundError):
+        raise
+    except Exception:
+        logger.exception("Error obteniendo los pagos del pedido")
+        raise InternalServerError("Error obteniendo los pagos del pedido")
 
 
 @app.get("/api/v1/orders/<order_id>")

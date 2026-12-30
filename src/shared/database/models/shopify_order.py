@@ -48,6 +48,9 @@ class _ShopifyOrderIdAsText(TypeDecorator[str]):
 #: El cliente lo ve traducido en el checkout, pero la API siempre reporta este valor.
 #: Es el mismo gateway que dispara el webhook de transferencias de APRO IA.
 BANK_TRANSFER_GATEWAY = "bank deposit"
+#: Pedido que no pasó por el checkout (creado desde una cotización del panel):
+#: Shopify no sabe cómo se pagará, y lo habitual es una transferencia.
+MANUAL_GATEWAY = "manual"
 
 
 class ShopifyOrder(Base, TimestampMixin, DictMixin):
@@ -178,6 +181,15 @@ class ShopifyOrder(Base, TimestampMixin, DictMixin):
             str(g).strip().lower() == BANK_TRANSFER_GATEWAY for g in gateways if g
         )
 
+    @property
+    def admits_transfer_receipt(self) -> bool:
+        """El equipo puede subirle un comprobante de transferencia."""
+        gateways = self.payment_gateway_names
+        manual = isinstance(gateways, list) and any(
+            str(g).strip().lower() == MANUAL_GATEWAY for g in gateways if g
+        )
+        return self.financial_status == "pending" and (self.is_bank_transfer or manual)
+
     def to_dict(self) -> dict[str, Any]:
         data = super().to_dict()
         for k, v in list(data.items()):
@@ -206,6 +218,7 @@ class ShopifyOrder(Base, TimestampMixin, DictMixin):
         data["payment_gateway_names"] = gateways
         # La UI no debería tener que conocer el nombre interno del gateway.
         data["is_bank_transfer"] = self.is_bank_transfer
+        data["admits_transfer_receipt"] = self.admits_transfer_receipt
 
         # Nombre de la empresa CRM: sin esto el frontend tiene que cruzar el UUID
         # contra su propio listado de empresas, que viene paginado y deja pedidos

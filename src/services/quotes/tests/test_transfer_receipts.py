@@ -534,3 +534,20 @@ def test_rutas_del_panel_exigen_sesion_y_rol(db, pedido, s3, monkeypatch):
         quotes_handler, "_cognito_user_or_none", lambda: {**usuario, "role": "KPI_VISUALIZERS"}
     )
     assert _http("GET", ruta)[0] == 403
+
+
+def test_el_equipo_sube_a_pedidos_manual_y_el_cliente_no(db, pedido, s3):
+    """#1215: el pedido creado desde una cotización queda con pago «manual»."""
+    admin = _usuario(db, "admin@x.cl", "ADMIN")
+    with db() as s:
+        o = s.scalar(select(ShopifyOrder).where(ShopifyOrder.order_name == "#1015"))
+        o.payment_gateway_names = ["manual"]
+        manual = str(o.id)
+        s.commit()
+    listado = {o["order_name"] for o in svc.list_pending_orders_panel(admin)["items"]}
+    assert listado == {"#1013", "#1015"}
+    rid = _subir_panel(s3, admin, manual)
+    assert svc.confirm_upload_panel(admin, rid)["status"] == "RECIBIDO"
+    assert [o["order_name"] for o in svc.list_pending_orders("100")["items"]] == ["#1013"]
+    with pytest.raises(svc.ReceiptNotFoundError):
+        _subir(s3, manual)
