@@ -12,6 +12,7 @@ CompanyLocation. Verificar la coherencia del ``totalPriceSet`` vs el PDF.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -285,9 +286,15 @@ query direccionesDraft($id: ID!) {{
 """
 
 _DRAFT_ORDER_COMPLETE = """
-mutation completarDraft($id: ID!, $paymentPending: Boolean) {
-  draftOrderComplete(id: $id, paymentPending: $paymentPending) {
-    draftOrder { id status order { id name } }
+mutation completarDraft($id: ID!, $paymentPending: Boolean, $paymentGatewayId: ID) {
+  draftOrderComplete(
+    id: $id, paymentPending: $paymentPending, paymentGatewayId: $paymentGatewayId
+  ) {
+    draftOrder {
+      id
+      status
+      order { id name displayFinancialStatus paymentGatewayNames }
+    }
     userErrors { field message }
   }
 }
@@ -845,6 +852,61 @@ def _poner_direcciones(shop_domain: str, token: str, quote: QuoteRequest) -> Non
         )
 
 
+def _gateway_transferencia(quote: QuoteRequest) -> str | None:
+    """ID del medio de pago «Bank Deposit» con que debe nacer el pedido.
+
+    Sin él Shopify deja el pedido como ``manual`` y APRO IA no lo reconoce como
+    transferencia (#1215). ``BANK_DEPOSIT_GATEWAY_COMPANIES`` acota las empresas
+    (``shopify_company_id`` separados por coma, ``*`` = todas, vacío = ninguna).
+    """
+    # El webhook de créditos de APRO IA también puede crear el pedido.
+    if getattr(quote, "payment_method", None) == "credito":
+        return None
+    gateway = (os.environ.get("BANK_DEPOSIT_GATEWAY_ID") or "").strip()
+    raw = os.environ.get("BANK_DEPOSIT_GATEWAY_COMPANIES") or ""
+    empresas = {e.strip() for e in raw.split(",") if e.strip()}
+    if not gateway or not empresas:
+        return None
+    empresa = str(getattr(quote, "shopify_company_id", None) or "").split("/")[-1]
+    return gateway if "*" in empresas or empresa in empresas else None
+
+
+def _completar_draft(
+    shop_domain: str, token: str, variables: dict, gateway: str | None
+) -> dict:
+    """Completa el draft; si Shopify rechaza el medio de pago, lo completa sin él."""
+    def _llamar(extra: dict) -> dict:
+        data = graphql_call(
+            shop_domain, token, _DRAFT_ORDER_COMPLETE, {**variables, **extra}
+        )
+        result = data.get("draftOrderComplete") or {}
+        errs = result.get("userErrors") or []
+        if errs:
+            raise ValueError(f"draftOrderComplete: {format_user_errors(errs)}")
+        return result.get("draftOrder") or {}
+
+    if not gateway:
+        return _llamar({})
+    try:
+        draft = _llamar({"paymentGatewayId": gateway})
+    except ValueError as e:
+        logger.warning(
+            "Shopify no completó el Draft Order con el medio de pago transferencia",
+            extra={"draft_order_gid": variables["id"], "error": str(e)},
+        )
+        # Tras un corte de red el pedido puede existir: no se completa dos veces.
+        data = graphql_call(
+            shop_domain, token, _DRAFT_ORDER_INVOICE_URL, {"id": variables["id"]}
+        )
+        actual = data.get("draftOrder") or {}
+        return actual if (actual.get("order") or {}).get("id") else _llamar({})
+    logger.info(
+        "Pedido creado con medio de pago transferencia",
+        extra={"draft_order_gid": variables["id"], "order": draft.get("order")},
+    )
+    return draft
+
+
 def complete_quote(
     session: Session, quote: QuoteRequest, *, payment_pending: bool = True
 ) -> dict:
@@ -865,17 +927,12 @@ def complete_quote(
     shop_domain, token = resolve_store_token(session, quote.shop_domain)
     _poner_atributos_facturacion(session, shop_domain, token, quote)
     _poner_direcciones(shop_domain, token, quote)
-    data = graphql_call(
+    draft = _completar_draft(
         shop_domain,
         token,
-        _DRAFT_ORDER_COMPLETE,
         {"id": quote.draft_order_gid, "paymentPending": bool(payment_pending)},
+        _gateway_transferencia(quote) if payment_pending else None,
     )
-    result = data.get("draftOrderComplete") or {}
-    errs = result.get("userErrors") or []
-    if errs:
-        raise ValueError(f"draftOrderComplete: {format_user_errors(errs)}")
-    draft = result.get("draftOrder") or {}
     order = draft.get("order") or {}
     if order.get("id"):
         quote.order_gid = order["id"]

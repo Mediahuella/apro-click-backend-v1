@@ -63,6 +63,9 @@ provider:
     # de salida solo corre para estas empresas y los webhooks que entran por
     # /qa se descartan si el RUT no esta aca. Vacio = QA apagado.
     APRO_IA_QA_ALLOWED_RUTS: ${env:APRO_IA_QA_ALLOWED_RUTS, ''}
+    # Medio de pago «Bank Deposit» de los pedidos creados desde una cotización.
+    BANK_DEPOSIT_GATEWAY_ID: ${env:BANK_DEPOSIT_GATEWAY_ID, ''}
+    BANK_DEPOSIT_GATEWAY_COMPANIES: ${env:BANK_DEPOSIT_GATEWAY_COMPANIES, ''}
     # Clave que APRO IA envía en el header x-api-key de su webhook de eventos
     # (quotation.created/updated/approved/rejected). Distinta de QUOTES_PUBLIC_API_KEY.
     APRO_IA_WEBHOOK_API_KEY: ${env:APRO_IA_WEBHOOK_API_KEY, ''}
