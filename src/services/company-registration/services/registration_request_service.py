@@ -80,6 +80,17 @@ RUT_DUPLICADO_EXENTO = "76943201-9"
 # siempre.
 _CREDIT_URL_VENTANA = dt.timedelta(hours=24)
 
+#: Parámetros de campaña que el formulario reenvía; se guardan en ``payload``.
+UTM_KEYS = (
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "utm_id",
+)
+UTM_MAX_LENGTH = 200
+
 # Vendedores "internos/dev" — sólo SUPERADMIN los ve en el KPI de referidos.
 # Mantener en minúsculas (comparación case-insensitive contra `users.email`).
 _REFERRAL_KPI_HIDDEN_EMAILS: frozenset[str] = frozenset({"zobekdev1@gmail.com"})
@@ -357,6 +368,7 @@ def _serialize_request(req: CompanyRegistrationRequest) -> dict[str, Any]:
         "shipping_last_name": payload.get("shipping_last_name"),
         "giro": payload.get("giro"),
         "direccion": payload.get("direccion"),
+        **{key: payload.get(key) for key in UTM_KEYS},
     }
     return out
 
@@ -430,6 +442,11 @@ class RegistrationRequestService:
         direccion = body.get("direccion")
         if isinstance(direccion, str) and direccion.strip():
             payload["direccion"] = direccion.strip()
+
+        for key in UTM_KEYS:
+            valor = body.get(key)
+            if isinstance(valor, str) and valor.strip():
+                payload[key] = valor.strip()[:UTM_MAX_LENGTH]
 
         payload = merge_body_shipping_into_payload(payload, body)
 

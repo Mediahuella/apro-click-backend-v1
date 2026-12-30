@@ -156,6 +156,8 @@ Los modelos SQLAlchemy viven en `src/shared/database/models/` y se copian a cada
 | `PriceListUpload` | (uploads de Excel) | `database/models/price_list.py` |
 | `ShopifyPriceSegment` | (segmentos B2B) | `database/models/price_list.py` |
 
+**UTM del registro** — `create_public_request` guarda `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content` y `utm_id` (opcionales, máx. 200 caracteres) en `company_registration_requests.payload`, sin migración, y la API los devuelve en cada solicitud (`null` si no vinieron). Conversión por campaña: agrupar por `payload->>'utm_campaign'` y `status`; `resolved_company_id` permite cruzar con los pedidos.
+
 **Link de invitación (`?from=<code>`)** — `users.referral_code` (unique). Se genera automáticamente para `role` en `{SALES, SUPERADMIN}`:
 
 - En **`create_user`** y al **promover a SALES/SUPERADMIN** en `update_user` (helper `_mint_unique_referral_code`).
